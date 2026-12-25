@@ -1,4 +1,4 @@
-﻿# Firebase App Hosting configuration
+# Firebase App Hosting configuration
 # https://firebase.google.com/docs/app-hosting/configure
 
 backend:
@@ -12,5 +12,46 @@ runConfig:
   maxInstances: 2
 
 env:
+  - variable: FIREBASE_PROJECT_ID
+    value: rapigestion-2
+  - variable: FIRESTORE_DATABASE_ID
+    value: ai-studio-puntodeventadelo-99bc134f-793f-40a0-acdb-49f626766fdc
   - variable: FIREBASE_CONFIG_JSON
     secret: FIREBASE_SERVICE_ACCOUNT_SECRET
+
+  # Configuración pública del Web SDK (inyectada a Vite durante el build)
+  - variable: VITE_FIREBASE_API_KEY
+    value: AIzaSyCrSMQ8jNJ7QOaET1GsmoDHXPpPOVqaThY
+    availability:
+      - BUILD
+      - RUNTIME
+  - variable: VITE_FIREBASE_AUTH_DOMAIN
+    value: rapigestion-2.firebaseapp.com
+    availability:
+      - BUILD
+      - RUNTIME
+  - variable: VITE_FIREBASE_PROJECT_ID
+    value: rapigestion-2
+    availability:
+      - BUILD
+      - RUNTIME
+  - variable: VITE_FIREBASE_STORAGE_BUCKET
+    value: rapigestion-2.firebasestorage.app
+    availability:
+      - BUILD
+      - RUNTIME
+  - variable: VITE_FIREBASE_MESSAGING_SENDER_ID
+    value: "526997793036"
+    availability:
+      - BUILD
+      - RUNTIME
+  - variable: VITE_FIREBASE_APP_ID
+    value: "1:526997793036:web:94edfe21744921f22a8129"
+    availability:
+      - BUILD
+      - RUNTIME
+  - variable: VITE_FIRESTORE_DATABASE_ID
+    value: ai-studio-puntodeventadelo-99bc134f-793f-40a0-acdb-49f626766fdc
+    availability:
+      - BUILD
+      - RUNTIME

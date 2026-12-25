@@ -52,6 +52,7 @@ export interface LimiteNumero {
   pais?: string;
   juego: string;
   sorteo?: string;
+  id_sorteo?: string;
   hora?: string;
   hora_limite?: string;
   numero: string;

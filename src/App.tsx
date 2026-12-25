@@ -16,13 +16,9 @@ const SuspenseLoader = () => (
   </div>
 );
 
-import { signOutUser } from "./services/authService";
-import { subscribeToAuthState } from "./services/authService";
-import { getGeneralConfig, subscribeToGeneralConfig, subscribeToResults } from "./services/configService";
-import { listRecentTickets, subscribeToTickets } from "./services/ticketService";
-import { listCashClosures, subscribeToCashClosures } from "./services/cashClosureService";
-import { changeUserPassword, createUser, deactivateUser, listUsers, subscribeToUsers, updateUser } from "./services/userService";
-import { isSupabaseEnabled } from "./lib/dataBackend";
+import { auth, firestore, ensureFirebaseAuthSession } from "./lib/firebase";
+import { onIdTokenChanged, signOut } from "firebase/auth";
+import { collection, doc, onSnapshot, query, orderBy, limit } from "firebase/firestore";
 import { AlertTriangle, Lock, Sun } from "lucide-react";
 import { Toaster } from "react-hot-toast";
 
@@ -42,6 +38,8 @@ export default function App() {
   const [closures, setClosures] = useState<CierreCaja[]>([]);
   const [serverTime, setServerTime] = useState("");
   const [loading, setLoading] = useState(true);
+  const [firebaseAuthReady, setFirebaseAuthReady] = useState(false);
+  const [listenerEpoch, setListenerEpoch] = useState(0);
   const [generalError, setGeneralError] = useState<string | null>(null);
   const [simulatedSupervisorId, setSimulatedSupervisorId] = useState<string>("");
 
@@ -60,7 +58,7 @@ export default function App() {
 
   const fetchUsers = async () => {
     try {
-      const data = await listUsers();
+      const data = await safeFetchJson("/api/usuarios");
       setUsers(data);
       // Keep selected user reference in sync with latest fields (like activo, estado)
       if (currentUser) {
@@ -74,8 +72,8 @@ export default function App() {
 
   const fetchConfig = async () => {
     try {
-      const data = await getGeneralConfig();
-      setConfig(prev => ({ ...prev, ...data } as Configuracion));
+      const data = await safeFetchJson("/api/configuracion");
+      setConfig(data);
     } catch (e) {
       console.error("Error loading configuration:", e);
     }
@@ -83,8 +81,8 @@ export default function App() {
 
   const fetchSales = async () => {
     try {
-      const data = await listRecentTickets(500);
-      setSales(data.map(ticket => ({ ...ticket.data, id: ticket.data.id || ticket.id })));
+      const data = await safeFetchJson("/api/ventas");
+      setSales(data);
     } catch (e) {
       console.error("Error loading sales:", e);
     }
@@ -92,7 +90,7 @@ export default function App() {
 
   const fetchClosures = async () => {
     try {
-      const data = await listCashClosures();
+      const data = await safeFetchJson("/api/cierres");
       setClosures(data);
     } catch (e) {
       console.error("Error loading closures:", e);
@@ -108,30 +106,72 @@ export default function App() {
     }
   };
 
-  // Attempt session rehydration from localStorage on mount
-  useEffect(() => {
-    if (isSupabaseEnabled) {
-      localStorage.removeItem("localToken");
-      localStorage.removeItem("currentUser");
-      return;
-    }
-    const token = localStorage.getItem("localToken");
-    const storedUser = localStorage.getItem("currentUser");
-    if (token && storedUser) {
-      try {
-        const parsed = JSON.parse(storedUser) as Usuario;
-        setCurrentUser(parsed);
-      } catch {
-        localStorage.removeItem("currentUser");
+  // Re-autentica Firebase Auth cuando un onSnapshot detecta expiración/permiso denegado
+  const recoverFirebaseSession = async () => {
+    if (!localStorage.getItem("localToken")) return;
+    try {
+      const refreshed = await ensureFirebaseAuthSession({ forceRefresh: true });
+      if (!refreshed) {
+        setFirebaseAuthReady(false);
+        setCurrentUser(null);
+        return;
       }
+      setCurrentUser(refreshed.user);
+      setFirebaseAuthReady(true);
+      setListenerEpoch((prev) => prev + 1);
+    } catch (err) {
+      console.error("[Auth] Error re-autenticando sesión de Firebase:", err);
     }
-  }, []);
+  };
 
-  // Initial Boot loader
+  const handleSnapshotError = (label: string) => (err: any) => {
+    console.error(`[onSnapshot ${label}] Error:`, err);
+    if (err?.code === "permission-denied" && localStorage.getItem("localToken")) {
+      void recoverFirebaseSession();
+    }
+  };
+
+  // Initial Boot loader: rehidrata Firebase Auth ANTES de montar vistas y listeners onSnapshot
   useEffect(() => {
+    let cancelled = false;
     const bootApp = async () => {
       setLoading(true);
       try {
+        const token = localStorage.getItem("localToken");
+        const storedUser = localStorage.getItem("currentUser");
+        if (token && storedUser) {
+          try {
+            const synced = await ensureFirebaseAuthSession();
+            if (!cancelled) {
+              if (synced) {
+                setCurrentUser(synced.user);
+                setFirebaseAuthReady(true);
+              } else {
+                setCurrentUser(null);
+                setFirebaseAuthReady(false);
+              }
+            }
+          } catch (reauthErr) {
+            console.error("[Boot] No se pudo rehidratar Firebase Auth:", reauthErr);
+            if (!cancelled) {
+              // Evitar montar listeners sin request.auth; pedir login limpio si no hay auth.currentUser
+              if (auth.currentUser) {
+                try {
+                  setCurrentUser(JSON.parse(storedUser) as Usuario);
+                  setFirebaseAuthReady(true);
+                } catch {
+                  localStorage.removeItem("currentUser");
+                }
+              } else {
+                localStorage.removeItem("localToken");
+                localStorage.removeItem("currentUser");
+                setCurrentUser(null);
+                setFirebaseAuthReady(false);
+              }
+            }
+          }
+        }
+
         await Promise.all([
           fetchUsers(),
           fetchConfig(),
@@ -139,66 +179,117 @@ export default function App() {
           fetchClock()
         ]);
       } catch (err) {
-        setGeneralError("Error de conexión con el backend Express. Asegúrate de que el servidor está corriendo.");
+        if (!cancelled) {
+          setGeneralError("Error de conexión con el backend Express. Asegúrate de que el servidor está corriendo.");
+        }
       } finally {
-        setLoading(false);
+        if (!cancelled) {
+          setLoading(false);
+        }
       }
     };
-    bootApp();
+    void bootApp();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
-  // Listen to Firebase Auth state
+  // Monitorea el token de Firebase Auth y re-autentica si expira mientras localToken sigue vigente
   useEffect(() => {
-    const unsubscribe = subscribeToAuthState((fbUser) => {
+    const unsubscribe = onIdTokenChanged(auth, (fbUser) => {
       if (fbUser) {
-        if (isSupabaseEnabled) {
-          void listUsers().then((usersList) => {
-            setUsers(usersList);
-            const matched = usersList.find((candidate) => candidate.id === fbUser.uid);
-            if (matched) {
-              setCurrentUser(matched);
-              void Promise.all([fetchConfig(), fetchSales(), fetchClosures()]);
-            }
-          }).catch((error) => console.error("Error cargando perfil de Supabase:", error));
-          return;
-        }
-        // Find user by email or UID
+        setFirebaseAuthReady(true);
         const matched = users.find(
-          (u) => u.email.toLowerCase() === fbUser.email?.toLowerCase() || u.id === fbUser.uid
+          (u) => (u.email || "").toLowerCase() === (fbUser.email || "").toLowerCase() || u.id === fbUser.uid
         );
         if (matched) {
           setCurrentUser(matched);
         }
+        return;
+      }
+
+      // fbUser es null: si aún existe sesión del backend, re-autenticar con Custom Token
+      if (localStorage.getItem("localToken")) {
+        setFirebaseAuthReady(false);
+        void recoverFirebaseSession();
       } else {
-        // Only clear if no rehydrated session exists
-        if (!localStorage.getItem("localToken")) {
-          setCurrentUser(null);
-        }
+        setFirebaseAuthReady(false);
+        setCurrentUser(null);
       }
     });
     return () => unsubscribe();
   }, [users]);
 
-  // ─── FIRESTORE REAL-TIME LISTENERS (reemplaza polling de 4s) ────────
+  // Al volver a primer plano (móvil/PWA), verificar y renovar Firebase Auth si expiró en reposo
+  useEffect(() => {
+    const handleVisibility = () => {
+      if (document.visibilityState !== "visible") return;
+      if (!localStorage.getItem("localToken")) return;
+      if (!auth.currentUser) {
+        void recoverFirebaseSession();
+      } else {
+        auth.currentUser.getIdToken().catch(() => {
+          void recoverFirebaseSession();
+        });
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => document.removeEventListener("visibilitychange", handleVisibility);
+  }, []);
+
+  // ─── FIRESTORE REAL-TIME LISTENERS (solo se inician con Firebase Auth listo) ──
+
+  const canListenFirestore = Boolean(currentUser && firebaseAuthReady);
 
   // Listener 1: Tickets en tiempo real (limitado a los últimos 500 para máximo rendimiento móvil)
   useEffect(() => {
-    const unsubscribe = subscribeToTickets({ limit: 500 }, (tickets) => setSales(tickets.map(ticket => ({ ...ticket.data, id: ticket.data.id || ticket.id }))),
-      (err) => console.error("[tickets live] Error:", err));
+    if (!canListenFirestore) return;
+    const ticketsQuery = query(
+      collection(firestore, "tickets"),
+      orderBy("timestamp_servidor", "desc"),
+      limit(500)
+    );
+
+    const unsubscribe = onSnapshot(
+      ticketsQuery,
+      (snapshot) => {
+        let hasChanges = false;
+        snapshot.docChanges().forEach((change) => {
+          if (change.type === "added" || change.type === "modified" || change.type === "removed") {
+            hasChanges = true;
+          }
+        });
+        if (hasChanges) {
+          const ticketsList = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as Venta));
+          setSales(ticketsList);
+        }
+      },
+      handleSnapshotError("tickets")
+    );
     return () => unsubscribe();
-  }, []);
+  }, [canListenFirestore, listenerEpoch]);
 
   // Listener 2: Cierres de caja en tiempo real → setClosures
   useEffect(() => {
-    const unsubscribe = subscribeToCashClosures(setClosures, (err) => console.error("[cierres live] Error:", err));
+    if (!canListenFirestore) return;
+    const unsubscribe = onSnapshot(
+      collection(firestore, "cierres_caja"),
+      (snapshot) => {
+        const closuresList = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as CierreCaja));
+        setClosures(closuresList);
+      },
+      handleSnapshotError("cierres")
+    );
     return () => unsubscribe();
-  }, []);
+  }, [canListenFirestore, listenerEpoch]);
 
   // Listener 3: Usuarios en tiempo real → setUsers
   useEffect(() => {
-    if (isSupabaseEnabled && !currentUser) return;
-    const unsubscribe = subscribeToUsers(
-      (usersList) => {
+    if (!canListenFirestore) return;
+    const unsubscribe = onSnapshot(
+      collection(firestore, "usuarios"),
+      (snapshot) => {
+        const usersList = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as Usuario));
         setUsers(usersList);
         setCurrentUser(prev => {
           if (!prev) return null;
@@ -206,37 +297,47 @@ export default function App() {
           return updated || prev;
         });
       },
-      (err) => console.error("[users live] Error:", err)
+      handleSnapshotError("usuarios")
     );
     return () => unsubscribe();
-  }, [currentUser?.id]);
+  }, [canListenFirestore, listenerEpoch]);
 
   // Listener 4: Configuración en tiempo real → setConfig
   useEffect(() => {
-    const unsubscribe = subscribeToGeneralConfig(
-      (data) => setConfig(prev => ({
-        ...prev,
-        ...data,
-        resultados: prev?.resultados || data.resultados || []
-      }) as Configuracion),
-      (err) => console.error("[onSnapshot configuracion] Error:", err)
+    if (!canListenFirestore) return;
+    const unsubscribe = onSnapshot(
+      doc(firestore, "configuracion", "general"),
+      (snap) => {
+        if (snap.exists()) {
+          const data = snap.data() as Configuracion;
+          setConfig(prev => ({
+            ...data,
+            resultados: prev?.resultados || data.resultados || []
+          }));
+        }
+      },
+      handleSnapshotError("configuracion")
     );
     return () => unsubscribe();
-  }, []);
+  }, [canListenFirestore, listenerEpoch]);
 
   // Listener 5: Resultados en tiempo real de Firestore → setConfig.resultados
   useEffect(() => {
-    const unsubscribe = subscribeToResults(
-      (resultadosList) => {
+    if (!canListenFirestore) return;
+    const q = query(collection(firestore, "resultados"), orderBy("timestamp", "desc"));
+    const unsubscribe = onSnapshot(
+      q,
+      (snapshot) => {
+        const resultadosList = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
         setConfig(prev => ({
           ...(prev || { sorteos: [] }),
           resultados: resultadosList as any
         }));
       },
-      (err) => console.error("[onSnapshot resultados] Error:", err)
+      handleSnapshotError("resultados")
     );
     return () => unsubscribe();
-  }, []);
+  }, [canListenFirestore, listenerEpoch]);
 
   // Clock sync: solo para precisión de reloj, cada 30s (no crítico en tiempo real)
   useEffect(() => {
@@ -276,8 +377,13 @@ export default function App() {
 
   const handleUpdateUser = async (userId: string, updates: Partial<Usuario>) => {
     try {
-      const updatedUser = await updateUser(userId, updates);
-      if (updatedUser) {
+      const res = await fetch(`/api/usuarios/${userId}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(updates)
+      });
+      if (res.ok) {
+        const updatedUser = await res.json();
         // Update users array
         setUsers(prev => prev.map(u => u.id === userId ? updatedUser : u));
         if (currentUser?.id === userId) {
@@ -293,12 +399,17 @@ export default function App() {
 
   const handleCreateUser = async (newUser: Omit<Usuario, "id" | "estado">) => {
     try {
-      const result = await createUser(newUser as any);
-      if (result.success) {
+      const res = await fetch("/api/usuarios", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(newUser)
+      });
+      if (res.ok) {
         await fetchUsers();
         return { success: true, error: null };
       }
-      return result;
+      const body = await res.json().catch(() => ({}));
+      return { success: false, error: body.error || `Error del servidor (HTTP ${res.status})` };
     } catch (e: any) {
       console.error("Error creating user:", e);
       return { success: false, error: e.message || "Error de red al contactar el servidor" };
@@ -307,8 +418,10 @@ export default function App() {
 
   const handleDeleteUser = async (userId: string) => {
     try {
-      const success = await deactivateUser(userId);
-      if (success) {
+      const res = await fetch(`/api/usuarios/${userId}`, {
+        method: "DELETE"
+      });
+      if (res.ok) {
         await fetchUsers();
         return true;
       }
@@ -316,16 +429,6 @@ export default function App() {
       console.error("Error deleting user:", e);
     }
     return false;
-  };
-
-  const handleChangeUserPassword = async (userId: string, newPassword: string) => {
-    try {
-      await changeUserPassword(userId, newPassword);
-      return true;
-    } catch (error) {
-      console.error("Error actualizando contraseña:", error);
-      return false;
-    }
   };
 
   const handleNewSaleCreated = (newSale: Venta) => {
@@ -362,10 +465,14 @@ export default function App() {
         <RoleSelector config={config} 
           currentUser={currentUser} 
           onLogout={async () => {
-            await signOutUser();
-            setCurrentUser(null);
+            try {
+              await fetch("/api/auth/logout", { method: "POST" });
+            } catch {}
             localStorage.removeItem("localToken");
             localStorage.removeItem("currentUser");
+            setFirebaseAuthReady(false);
+            setCurrentUser(null);
+            await signOut(auth).catch(() => {});
             // Prevent back button from restoring the app
             window.history.pushState(null, "", window.location.href);
           }}
@@ -376,7 +483,9 @@ export default function App() {
 
       {/* Main viewport with strict layout checks */}
       <div className="flex-1 w-full flex flex-col min-h-0 overflow-hidden">
-        {currentUser && config ? (
+        {currentUser && !firebaseAuthReady ? (
+          <SuspenseLoader />
+        ) : currentUser && config ? (
           
           !currentUser.activo ? (
             
@@ -414,7 +523,6 @@ export default function App() {
                 onUpdateUser={handleUpdateUser}
                 onCreateUser={handleCreateUser}
                 onDeleteUser={handleDeleteUser}
-                onChangeUserPassword={handleChangeUserPassword}
                 simulatedSupervisorId={simulatedSupervisorId}
               />
                 </Suspense>
@@ -459,11 +567,10 @@ export default function App() {
         ) : (
           <div className="flex-1 overflow-y-auto p-4 flex items-center justify-center">
             <Login config={config} users={users} onLoginSuccess={(u) => {
+              setFirebaseAuthReady(true);
               setCurrentUser(u);
-              void fetchUsers();
-              if (isSupabaseEnabled) void Promise.all([fetchConfig(), fetchSales(), fetchClosures()]);
               // [FASE 3] Get or Create resumen_diario at startup
-              if (u.rol === 'vendedor' && !isSupabaseEnabled) {
+              if (u.rol === 'vendedor') {
                 fetch("/api/resumen-diario/init", {
                   method: "POST",
                   headers: { "Content-Type": "application/json" },

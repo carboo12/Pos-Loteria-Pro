@@ -1,7 +1,6 @@
 import { useState, useEffect, FormEvent, useMemo } from "react";
 import { collection, addDoc, getDocs, deleteDoc, doc, query, orderBy, serverTimestamp, onSnapshot, where, limit } from "firebase/firestore";
 import { firestore } from "../lib/firebase";
-import { subscribeToResults } from "../services/configService";
 import {
   LayoutDashboard,
   Users,
@@ -41,7 +40,8 @@ import {
 } from "lucide-react";
 import { Usuario, Configuracion, Venta, CierreCaja, Sorteo } from "../types";
 import { toDateStr, getTicketDate, getLocalTodayStr, getNicaraguaISOString, parseISOTimeParts, getNicaraguaNow, getTicketEmissionISOString } from "../lib/date-utils";
-import { isJuega4, canonicalGameName } from "../lib/game-utils";
+import { isJuega4, canonicalGameName, normalizeNumeroForGame } from "../lib/game-utils";
+import { resolveLimitAmount } from "../lib/limit-engine";
 
 import { useFacturacion } from "../hooks/useFacturacion";
 import { getVendedorReporteAcumulado } from "../lib/finance-engine";
@@ -168,7 +168,6 @@ interface AdminInterfaceProps {
   onUpdateUser: (userId: string, updates: Partial<Usuario>) => Promise<boolean>;
   onCreateUser: (newUser: any) => Promise<{ success: boolean; error: string | null }>;
   onDeleteUser: (userId: string) => Promise<boolean>;
-  onChangeUserPassword: (userId: string, newPassword: string) => Promise<boolean>;
   simulatedSupervisorId?: string;
 }
 
@@ -186,7 +185,6 @@ export default function AdminInterface({
   onUpdateUser,
   onCreateUser,
   onDeleteUser,
-  onChangeUserPassword,
   simulatedSupervisorId
 }: AdminInterfaceProps) {
   const [activeSection, setActiveSection] = useState<"dashboard" | "cierres" | "config" | "usuarios" | "resultados" | "limites" | "reportes" | "finanzas" | "buscador" | "ticketedit" | "adminpanel">("dashboard");
@@ -207,6 +205,7 @@ export default function AdminInterface({
   const [editingUser, setEditingUser] = useState<Usuario | null>(null);
 
   const [userFormName, setUserFormName] = useState("");
+  const [userFormEmail, setUserFormEmail] = useState("");
   const [userFormUsername, setUserFormUsername] = useState("");
   const [userFormPassword, setUserFormPassword] = useState("");
   const [showUserFormPassword, setShowUserFormPassword] = useState(false);
@@ -221,9 +220,6 @@ export default function AdminInterface({
 
   // Deletion Custom Modal
   const [deletingUser, setDeletingUser] = useState<Usuario | null>(null);
-  const [passwordTargetUserId, setPasswordTargetUserId] = useState<string | null>(null);
-  const [passwordDraft, setPasswordDraft] = useState("");
-  const [passwordSaving, setPasswordSaving] = useState(false);
 
   // Supervisor Assignment Interactive Panel
   const [selectedSupervisorForAssignment, setSelectedSupervisorForAssignment] = useState<Usuario | null>(null);
@@ -409,7 +405,19 @@ export default function AdminInterface({
   // Fetch lists
   // Real-time Firestore listener for resultados (handles added/modified/removed)
   useEffect(() => {
-    const unsubscribe = subscribeToResults((results) => setResultsList(results), (err) => {
+    const q = query(collection(firestore, "resultados"), orderBy("timestamp", "desc"));
+    const unsubscribe = onSnapshot(q, (snapshot) => {
+      let changed = false;
+      snapshot.docChanges().forEach((change) => {
+        if (change.type === "added" || change.type === "modified" || change.type === "removed") {
+          changed = true;
+        }
+      });
+      if (changed) {
+        const data = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
+        setResultsList(data);
+      }
+    }, (err) => {
       console.error("[onSnapshot resultados] Error:", err);
     });
     return () => unsubscribe();
@@ -1208,6 +1216,7 @@ export default function AdminInterface({
   const openCreateUserModal = () => {
     setEditingUser(null);
     setUserFormName("");
+    setUserFormEmail("");
     setUserFormUsername("");
     setUserFormPassword("");
     setShowUserFormPassword(false);
@@ -1222,6 +1231,7 @@ export default function AdminInterface({
   const openCreateAdminModal = () => {
     setEditingUser(null);
     setUserFormName("");
+    setUserFormEmail("");
     setUserFormUsername("");
     setUserFormPassword("");
     setShowUserFormPassword(false);
@@ -1236,6 +1246,7 @@ export default function AdminInterface({
   const openEditUserModal = (targetUser: Usuario) => {
     setEditingUser(targetUser);
     setUserFormName(targetUser.nombre);
+    setUserFormEmail(targetUser.email);
     setUserFormUsername(targetUser.usuario || "");
     setUserFormPassword("");
     setShowUserFormPassword(false);
@@ -1252,8 +1263,8 @@ export default function AdminInterface({
     setAlertText(null);
     setSuccessText(null);
 
-    if (!userFormName.trim() || !userFormUsername.trim()) {
-      setAlertText("Por favor complete el nombre y el nombre de usuario.");
+    if (!userFormName.trim() || !userFormEmail.trim() || !userFormUsername.trim()) {
+      setAlertText("Por favor complete todos los campos obligatorios: Nombre, Nickname (usuario) y Correo Electrónico.");
       return;
     }
 
@@ -1267,7 +1278,7 @@ export default function AdminInterface({
       nombre: userFormName.trim(),
       usuario: userFormUsername.trim().toLowerCase(),
       rol: userFormRole,
-      email: `${userFormUsername.trim().toLowerCase()}@app.local`,
+      email: userFormEmail.trim(),
       estado: userFormStatus,
       activo: userFormStatus === "activo",
       region: userFormRegion,
@@ -1300,26 +1311,6 @@ export default function AdminInterface({
       } else {
         setAlertText(result.error || "Ocurrió un error al guardar el usuario.");
       }
-    }
-  };
-
-  const handleSaveUserPassword = async (e: FormEvent, targetUser: Usuario) => {
-    e.preventDefault();
-    if (passwordDraft.length < 8) {
-      toast.error("La contraseña debe tener al menos 8 caracteres.");
-      return;
-    }
-    setPasswordSaving(true);
-    try {
-      const saved = await onChangeUserPassword(targetUser.id, passwordDraft);
-      if (!saved) throw new Error("No se pudo actualizar la contraseña.");
-      toast.success(`Contraseña de @${targetUser.usuario} actualizada.`);
-      setPasswordTargetUserId(null);
-      setPasswordDraft("");
-    } catch (error: any) {
-      toast.error(error?.message || "No se pudo actualizar la contraseña.");
-    } finally {
-      setPasswordSaving(false);
     }
   };
 
@@ -1803,6 +1794,14 @@ export default function AdminInterface({
     try {
       const url = editingLimitId ? `/api/limites-numeros/${editingLimitId}` : "/api/limites-numeros";
       const method = editingLimitId ? "PUT" : "POST";
+      const selectedSorteoObj = selectedSorteoLimite !== "TODOS"
+        ? (config.sorteos.find(s => s.nombre === selectedSorteoLimite && (selectedJuegoLimite === "TODOS" || s.juego === selectedJuegoLimite)) ||
+           config.sorteos.find(s => s.nombre === selectedSorteoLimite))
+        : null;
+      const rawNumero = (numeroLimiteInput.trim() || "TODOS");
+      const normalizedNumero = rawNumero.toUpperCase() === "TODOS"
+        ? "TODOS"
+        : normalizeNumeroForGame(rawNumero, selectedJuegoLimite === "TODOS" ? "TODOS" : selectedJuegoLimite);
       const res = await fetch(url, {
         method: method,
         headers: { "Content-Type": "application/json" },
@@ -1813,10 +1812,11 @@ export default function AdminInterface({
           pais: selectedPaisLimite,
           juego: selectedJuegoLimite,
           sorteo: selectedSorteoLimite,
+          id_sorteo: selectedSorteoObj?.id || "",
           hora: selectedHoraLimite,
           hora_limite: selectedHoraLimite,
-          numero: numeroLimiteInput.trim() || "TODOS",
-          numero_jugado: numeroLimiteInput.trim() || "TODOS",
+          numero: normalizedNumero,
+          numero_jugado: normalizedNumero,
           max_monto: limitAmt,
           montoMaximo: limitAmt,
           techo_dinero: limitAmt
@@ -1852,14 +1852,17 @@ export default function AdminInterface({
     setSelectedVendedorLimite(lim.id_vendedor || "TODOS");
     setSelectedPaisLimite(lim.pais || "TODOS");
     setSelectedJuegoLimite(lim.juego || "TODOS");
-    setSelectedSorteoLimite(lim.sorteo || "TODOS");
+    const sorteoNameFromRule = lim.id_sorteo && (!lim.sorteo || lim.sorteo === "TODOS")
+      ? (config.sorteos.find(s => s.id === lim.id_sorteo)?.nombre || "TODOS")
+      : (lim.sorteo || "TODOS");
+    setSelectedSorteoLimite(sorteoNameFromRule);
     setSelectedHoraLimite(lim.hora_limite || lim.hora || "TODOS");
 
     const limitNum = lim.numero ?? lim.numero_jugado ?? "TODOS";
     setNumeroLimiteInput(limitNum === "TODOS" ? "" : String(limitNum));
 
-    const limitAmt = lim.max_monto ?? lim.techo_dinero ?? 0;
-    setLimiteDineroInput(String(limitAmt));
+    const limitAmt = resolveLimitAmount(lim);
+    setLimiteDineroInput(limitAmt > 0 ? String(limitAmt) : "");
 
     // Scroll to the configuration form to ensure visibility
     const formElement = document.querySelector("form");
@@ -3148,7 +3151,9 @@ export default function AdminInterface({
                             </div>
 
                             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-gray-500 font-sans">
-                              <span className="font-mono font-bold text-blue-950">@{u.usuario || "sin-username"}</span>
+                              <span className="font-mono font-bold text-blue-950">@{u.usuario || u.email.split("@")[0]}</span>
+                              <span className="text-gray-300">|</span>
+                              <span className="font-mono">{u.email}</span>
                             </div>
 
                             <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -3184,14 +3189,6 @@ export default function AdminInterface({
 
                           {/* Right Controls */}
                           <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 shrink-0 w-full sm:w-auto pt-2 sm:pt-0 border-t sm:border-t-0 border-gray-100">
-                            <button
-                              onClick={() => { setPasswordTargetUserId(passwordTargetUserId === u.id ? null : u.id); setPasswordDraft(""); }}
-                              className="px-3 py-2 min-h-[44px] flex items-center justify-center gap-1.5 rounded-lg text-[10px] font-bold uppercase border border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100 cursor-pointer"
-                              title="Cambiar contraseña desde el panel"
-                            >
-                              <Lock className="w-3.5 h-3.5" />
-                              <span>Contraseña</span>
-                            </button>
                             {/* Manage Team Button (Only for Supervisors) */}
                             {isSupervisor && (
                               <button
@@ -3250,26 +3247,6 @@ export default function AdminInterface({
                               </button>
                             )}
                           </div>
-                          {passwordTargetUserId === u.id && (
-                            <form onSubmit={(event) => void handleSaveUserPassword(event, u)} className="w-full flex flex-col sm:flex-row gap-2 pt-3 border-t border-amber-100">
-                              <label className="sr-only" htmlFor={`new-password-${u.id}`}>Nueva contraseña para {u.usuario}</label>
-                              <input
-                                id={`new-password-${u.id}`}
-                                type="password"
-                                autoComplete="new-password"
-                                minLength={8}
-                                required
-                                value={passwordDraft}
-                                onChange={(event) => setPasswordDraft(event.target.value)}
-                                placeholder="Nueva contraseña (mínimo 8 caracteres)"
-                                className="flex-1 px-3 py-2 min-h-[44px] rounded-lg border border-amber-200 bg-white text-sm"
-                              />
-                              <button disabled={passwordSaving} className="px-4 py-2 min-h-[44px] rounded-lg bg-amber-700 text-white text-xs font-bold disabled:opacity-50">
-                                {passwordSaving ? "Guardando…" : "Guardar contraseña"}
-                              </button>
-                              <button type="button" onClick={() => { setPasswordTargetUserId(null); setPasswordDraft(""); }} className="px-3 py-2 min-h-[44px] rounded-lg border border-gray-200 text-xs font-bold">Cancelar</button>
-                            </form>
-                          )}
                         </div>
                       );
                     })}
@@ -3487,7 +3464,7 @@ export default function AdminInterface({
                         } else if (matchedJuego === "Premia2") {
                           placeholder = "ej: 4588 (4 digitos)";
                         } else if (matchedJuego === "Pega 3") {
-                          placeholder = "ej: 123456 (6 digitos)";
+                          placeholder = "ej: 456 (3 digitos)";
                         } else if (matchedJuego === "Súper Premio") {
                           placeholder = "ej: 12 dígitos (rango 01-33)";
                         } else if (matchedJuego === "Jugá 3" || matchedJuego === "3 Monazos") {
@@ -3689,7 +3666,7 @@ export default function AdminInterface({
                           {selectedJuegoLimite === "Juega 4" ? "4 dig." :
                             selectedJuegoLimite === "Premia2" ? "4 dig." :
                             selectedJuegoLimite === "Jugá 3" || selectedJuegoLimite === "3 Monazos" ? "3 dig." :
-                              selectedJuegoLimite === "Pega 3" ? "6 dig." :
+                              selectedJuegoLimite === "Pega 3" ? "3 dig." :
                                 selectedJuegoLimite === "Súper Premio" ? "12 dig." : "2 dig."}
                         </span>
                       </div>
@@ -3773,7 +3750,7 @@ export default function AdminInterface({
                         {limitsList.map((lim: any) => {
                           const matchedUser = users.find(u => u.id === lim.id_vendedor);
                           const limitNum = lim.numero ?? lim.numero_jugado ?? "TODOS";
-                          const limitAmt = lim.max_monto ?? lim.techo_dinero ?? 0;
+                          const limitAmt = resolveLimitAmount(lim);
                           return (
                             <tr key={lim.id} className="hover:bg-gray-50">
                               <td className="p-2.5 font-bold text-gray-700 uppercase">
@@ -4859,18 +4836,29 @@ export default function AdminInterface({
                 </span>
               </div>
 
+              {/* Email */}
+              <div>
+                <label className="block text-xs font-display font-black text-gray-700 uppercase tracking-wider mb-1">Correo Electrónico *</label>
+                <input
+                  type="email"
+                  required
+                  placeholder="e.g. juan@empresa.com"
+                  value={userFormEmail}
+                  onChange={(e) => setUserFormEmail(e.target.value)}
+                  className="w-full px-4 py-2.5 min-h-[44px] bg-gray-50 border border-gray-300 rounded-xl font-sans text-xs font-bold text-gray-900 focus:outline-none focus:border-blue-900 focus:bg-white transition-all font-mono"
+                />
+              </div>
+
               {/* Password */}
-              {!editingUser && <div>
+              <div>
                 <label className="block text-xs font-display font-black text-gray-700 uppercase tracking-wider mb-1">
-                  Contraseña de Acceso *
+                  {editingUser ? "Contraseña (Opcional)" : "Contraseña de Acceso *"}
                 </label>
                 <div className="relative">
                   <input
                     type={showUserFormPassword ? "text" : "password"}
-                    autoComplete="new-password"
-                    minLength={8}
-                    required
-                    placeholder="Mínimo 8 caracteres"
+                    required={!editingUser}
+                    placeholder={editingUser ? "Dejar en blanco para no modificar" : "Mínimo 6 caracteres"}
                     value={userFormPassword}
                     onChange={(e) => setUserFormPassword(e.target.value)}
                     className="w-full pl-4 pr-11 py-2.5 min-h-[44px] bg-gray-50 border border-gray-300 rounded-xl font-sans text-xs font-bold text-gray-900 focus:outline-none focus:border-blue-900 focus:bg-white transition-all font-mono"
@@ -4883,7 +4871,7 @@ export default function AdminInterface({
                     {showUserFormPassword ? <EyeOff className="w-4.5 h-4.5" /> : <Eye className="w-4.5 h-4.5" />}
                   </button>
                 </div>
-              </div>}
+              </div>
 
               {/* Roles selection */}
               <div>

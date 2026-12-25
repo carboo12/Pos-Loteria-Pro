@@ -1,5 +1,14 @@
 import { useState } from "react";
-import { findTicketByPublicId, updateTicketByDocumentId } from "../services/ticketService";
+import {
+  collection,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  query,
+  where,
+} from "firebase/firestore";
+import { firestore } from "../lib/firebase";
 import { getTicketDate, toDateSafe } from "../lib/date-utils";
 import { AlertCircle, CalendarClock, CheckCircle, Edit2, Hash, Loader2, Save, Search } from "lucide-react";
 import toast from "react-hot-toast";
@@ -70,14 +79,42 @@ export default function TicketEditSection() {
     resetResult();
 
     try {
-      const record = await findTicketByPublicId(cleanNum);
-      if (!record) {
+      let snap: any = null;
+      let matchedBy = "";
+
+      const directSnap = await getDoc(doc(firestore, "tickets", cleanNum));
+      if (directSnap.exists()) {
+        snap = directSnap;
+        matchedBy = "ID de documento";
+      }
+
+      if (!snap) {
+        const byIdTicket = await getDocs(
+          query(collection(firestore, "tickets"), where("id_ticket", "==", cleanNum), limit(1))
+        );
+        if (!byIdTicket.empty) {
+          snap = byIdTicket.docs[0];
+          matchedBy = "campo id_ticket";
+        }
+      }
+
+      if (!snap) {
+        const byNumeroTicket = await getDocs(
+          query(collection(firestore, "tickets"), where("numero_ticket", "==", cleanNum), limit(1))
+        );
+        if (!byNumeroTicket.empty) {
+          snap = byNumeroTicket.docs[0];
+          matchedBy = "campo numero_ticket";
+        }
+      }
+
+      if (!snap) {
         setError(`No se encontró ningún ticket con número "${cleanNum}".`);
         return;
       }
 
-      const { id, data } = record;
-      setFoundTicket({ id, data, matchedBy: id === cleanNum ? "ID de documento" : "id_ticket / numero_ticket" });
+      const data = snap.data() as any;
+      setFoundTicket({ id: snap.id, data, matchedBy });
       const emisionValue = toDateTimeLocal(data.fecha_emision || data.timestamp_servidor || data.timestamp);
       const ventaValue = toDateLocal(data.fecha_venta);
       setFechaEmision(emisionValue);
@@ -123,7 +160,18 @@ export default function TicketEditSection() {
         updates.fecha_venta = fechaEmision.substring(0, 10);
       }
 
-      await updateTicketByDocumentId(foundTicket.id, updates);
+      const response = await fetch(`/api/tickets/${encodeURIComponent(foundTicket.id)}/fechas`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...(updates.fecha_emision ? { fecha_emision: updates.fecha_emision } : {}),
+          ...(updates.fecha_venta ? { fecha_venta: updates.fecha_venta } : {}),
+        }),
+      });
+      if (!response.ok) {
+        const errBody = await response.json().catch(() => ({}));
+        throw new Error(errBody.error || `Error del servidor (HTTP ${response.status})`);
+      }
 
       setFoundTicket({
         ...foundTicket,

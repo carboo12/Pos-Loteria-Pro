@@ -68,14 +68,23 @@ npm install
 cp .env.example .env.local
 ```
 
-Edita `.env.local` con tus credenciales:
+Edita `.env.local` con las credenciales del proyecto Firebase `rapigestion-2` (ver `.env.example`):
 
 ```env
-GEMINI_API_KEY="tu-gemini-api-key"
-APP_URL="http://localhost:3000"
-FIREBASE_SERVICE_ACCOUNT_PATH="ruta/a/tu-service-account.json"
-FIREBASE_DATABASE_URL="https://tu-proyecto.firebaseio.com"
+FIREBASE_PROJECT_ID=rapigestion-2
+FIRESTORE_DATABASE_ID=ai-studio-puntodeventadelo-99bc134f-793f-40a0-acdb-49f626766fdc
+FIREBASE_CONFIG_JSON={...service account de rapigestion-2...}
+
+VITE_FIREBASE_API_KEY=...
+VITE_FIREBASE_AUTH_DOMAIN=rapigestion-2.firebaseapp.com
+VITE_FIREBASE_PROJECT_ID=rapigestion-2
+VITE_FIREBASE_STORAGE_BUCKET=rapigestion-2.firebasestorage.app
+VITE_FIREBASE_MESSAGING_SENDER_ID=526997793036
+VITE_FIREBASE_APP_ID=1:526997793036:web:94edfe21744921f22a8129
+VITE_FIRESTORE_DATABASE_ID=ai-studio-puntodeventadelo-99bc134f-793f-40a0-acdb-49f626766fdc
 ```
+
+> Para desarrollo local, `FIREBASE_CONFIG_JSON` contiene el service account JSON de `rapigestion-2`; en App Hosting se inyecta por Secret Manager (`FIREBASE_SERVICE_ACCOUNT_SECRET`).
 
 ### Ejecutar en desarrollo
 

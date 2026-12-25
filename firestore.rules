@@ -1,8 +1,13 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+    // Lecturas permitidas solo a usuarios autenticados.
+    // Todas las escrituras (tickets, configuración, límites, cierres, usuarios,
+    // agregados de techos) las realiza exclusivamente el backend con Admin SDK,
+    // que ignora estas reglas. El cliente nunca escribe directo en Firestore.
     match /{document=**} {
-      allow read, write: if request.auth != null;
+      allow read: if request.auth != null;
+      allow write: if false;
     }
   }
 }

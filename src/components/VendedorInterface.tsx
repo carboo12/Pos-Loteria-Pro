@@ -39,15 +39,22 @@ import ReporteSorteoView from "./ReporteSorteoView";
 import LiveClock from "./LiveClock";
 import { useFacturacion } from "../hooks/useFacturacion";
 import { MAX_MONTO_POR_NUMERO_CS } from "../lib/prize-utils";
-import { collection, query, where, getDocs, doc, updateDoc, getDoc, onSnapshot, orderBy, limit } from "firebase/firestore";
+import { collection, query, where, getDocs, doc, getDoc, onSnapshot, orderBy, limit } from "firebase/firestore";
 import { firestore } from "../lib/firebase";
-import { subscribeToTickets } from "../services/ticketService";
 import { BluetoothPrinterService, PrinterStatus } from "../services/BluetoothPrinterService";
 import { buildTicketBuffer, ticketDataFromVenta, loadLogoBitmap } from "../services/escpos-builder";
 import { isSorteoHabilitado, getDiasHabilitadosShortLabel, isDateValidForSorteo, getNextValidDate } from "../lib/sorteo-utils";
 import { toDateSafe, toDateStr, getTicketDate, getTicketAmount, getLocalTodayStr, getNicaraguaISOString, getNicaraguaNow } from "../lib/date-utils";
 import { calculatePrizeMultiplier, getTicketTheoreticalPrize, findResultadoForTicket, isMatchingWinner } from "../lib/prize-utils";
 import { isJuega4, getMaxDigitsForGame, normalizeNumeroForGame } from "../lib/game-utils";
+import {
+  evaluateLimits,
+  addTicketToSoldByNumber,
+  getTicketCycleDate,
+  isTicketCancelled,
+  convertToCs,
+  type SoldByNumber
+} from "../lib/limit-engine";
 
 const formatTo12HourTime = (dateInput: Date | string | number, includeSeconds: boolean = true): string => {
   try {
@@ -736,19 +743,15 @@ export default function VendedorInterface({
   const handleEfectuarPago = async (tId: string, montoPremio?: number) => {
     setLoading(true);
     try {
-      const docRef = doc(firestore, "tickets", tId);
-      // Inyección automática de fecha_pago: el egreso siempre se registra
-      // en el día en que el vendedor/admin ejecuta el pago, no en la fecha
-      // de emisión del ticket. Esto garantiza que el motor financiero descuente
-      // el premio del corte de caja del día real del desembolso.
-      const fechaPago = getLocalTodayStr();
-      const timestampPago = getNicaraguaISOString(); // Para auditoría
-      await updateDoc(docRef, {
-        estado: "pagado",
-        fecha_pago: fechaPago,
-        timestamp_pago: timestampPago,
-        ...(montoPremio != null && montoPremio > 0 ? { monto_premio: montoPremio } : {})
+      const response = await fetch(`/api/ventas/${encodeURIComponent(tId)}/registrar-pago`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(montoPremio != null && montoPremio > 0 ? { monto_premio: montoPremio } : {})
       });
+      if (!response.ok) {
+        const errBody = await response.json().catch(() => ({}));
+        throw new Error(errBody.error || `Error del servidor (HTTP ${response.status})`);
+      }
 
       toast.success("¡Pago registrado con éxito!");
       setPaymentResult(null);
@@ -820,19 +823,30 @@ export default function VendedorInterface({
   useEffect(() => {
     if (!user.id || !reportFilterFechaInicio || !reportFilterFechaFin) return;
     setReportLoading(true);
-    const unsubscribe = subscribeToTickets({ sellerId: user.id, fechaInicio: reportFilterFechaInicio, fechaFin: reportFilterFechaFin }, (records) => {
-      const tickets = records.map(({ id, data }) => ({
-        ...data,
-        id: data.id || id,
-        fecha_emision_date: toDateSafe(data.timestamp_servidor || data.fecha_emision || data.fecha_venta)
-      }));
+    const q = query(
+      collection(firestore, "tickets"),
+      where("id_vendedor", "==", user.id),
+      where("fecha_venta", ">=", reportFilterFechaInicio),
+      where("fecha_venta", "<=", reportFilterFechaFin)
+    );
+
+    const unsubscribe = onSnapshot(q, (querySnapshot) => {
+      // Rebuild full list from current snapshot (excludes deleted docs)
+      const tickets = querySnapshot.docs.map(docVal => {
+        const data = docVal.data();
+        return {
+          id: docVal.id,
+          ...data,
+          fecha_emision_date: toDateSafe(data.timestamp_servidor || data.fecha_emision || data.fecha_venta)
+        };
+      });
       // Sort descending by emission date/time
       tickets.sort((a, b) => b.fecha_emision_date.getTime() - a.fecha_emision_date.getTime());
       setReportTickets(tickets);
       setReportLoading(false);
     }, (err) => {
       console.error("Error in onSnapshot tickets:", err);
-      toast.error("Error de conexión en tiempo real con la base de datos");
+      toast.error("Error de conexión en tiempo real con Firestore");
       setReportLoading(false);
     });
 
@@ -1068,8 +1082,16 @@ export default function VendedorInterface({
       setTodayTickets([]);
       return;
     }
-    const unsubscribe = subscribeToTickets({ sellerId: user.id, fechaInicio: todayKey, fechaFin: todayKey },
-      (records) => setTodayTickets(records.map(({ id, data }) => ({ ...data, id: data.id || id } as Venta))),
+    const q = query(
+      collection(firestore, "tickets"),
+      where("id_vendedor", "==", user.id),
+      where("fecha_venta", "==", todayKey)
+    );
+    const unsubscribe = onSnapshot(
+      q,
+      (snapshot) => {
+        setTodayTickets(snapshot.docs.map((d) => ({ id: d.id, ...d.data() } as Venta)));
+      },
       (err) => {
         console.error("[VendedorInterface] Error en tickets de hoy:", err);
         setTodayTickets([]);
@@ -1250,169 +1272,84 @@ export default function VendedorInterface({
     return `${hour}:${min} ${ampm}`;
   };
 
-  // Perform granular limit check in real-time
+  // Chequeo de techos en tiempo real con el motor compartido (pre-check UI).
+  // El backend valida de forma atómica contra los agregados de Firestore.
   function getRealTimeLimitCheck() {
-    if (!numeroJugado || !selectedSorteo) return null;
-
     const limits = config?.limites_numeros || [];
-    
-    // Find the selected Sorteo object to get its details
-    const activeSorteoObj = config?.sorteos?.find(s => s.nombre === selectedSorteo);
-    const transHora = activeSorteoObj ? formatHourToAmPm(activeSorteoObj.hora_sorteo).toUpperCase() : "";
+    if (limits.length === 0) return null;
+    if (!selectedJuego || !selectedSorteo) return null;
 
-    // Search for a matching limit rule
-    const matchedLimit = limits.find((l: any) => {
-      // 1. Match Game
-      const limitJuego = l.juego || "";
-      const gameMatch = !limitJuego || limitJuego === "TODOS" || limitJuego.toLowerCase() === selectedJuego.toLowerCase();
-      if (!gameMatch) return false;
-
-      // 2. Match Number (normalizado con padStart para evitar "03" !== "3")
-      const limitNum = l.numero ?? l.numero_jugado ?? "TODOS";
-      const numMatch = limitNum === "TODOS" || normalizeNumeroForGame(limitNum, selectedJuego) === normalizeNumeroForGame(numeroJugado, selectedJuego);
-      if (!numMatch) return false;
-
-      // 3. Match Seller
-      const limitSellerId = l.id_vendedor || l.vendedorId || "";
-      const sellerMatch = !limitSellerId || limitSellerId === "TODOS" || limitSellerId === user.id;
-      if (!sellerMatch) return false;
-
-      // 4. Match Country/Pais
-      const limitPais = l.pais || "";
-      const paisMatch = !limitPais || limitPais === "TODOS" || limitPais.toLowerCase() === selectedPais.toLowerCase();
-      if (!paisMatch) return false;
-
-      // 5. Match Sorteo
-      const limitSorteoName = l.sorteo || "";
-      const sorteoMatch = !limitSorteoName || limitSorteoName === "TODOS" ||
-                          selectedSorteo.toLowerCase().includes(limitSorteoName.toLowerCase()) ||
-                          limitSorteoName.toLowerCase().includes(selectedSorteo.toLowerCase());
-      if (!sorteoMatch) return false;
-
-      // 6. Match Hour
-      const limitHora = (l.hora || l.hora_limite || "").trim().toUpperCase();
-      const horaMatch = !limitHora || limitHora === "TODOS" || limitHora === "CUALQUIERA" || limitHora === transHora;
-      if (!horaMatch) return false;
-
-      return true;
-    });
-
-    if (!matchedLimit) return null;
-
-    // We found a matching rule! Calculate already sold accumulated today in C$
-    const limitMontoCs = Number(matchedLimit.max_monto ?? matchedLimit.montoMaximo ?? matchedLimit.techo_dinero);
+    const activeSorteoObj =
+      config?.sorteos?.find((s: any) => s.nombre === selectedSorteo && s.juego === selectedJuego) ||
+      config?.sorteos?.find((s: any) => s.nombre === selectedSorteo);
+    const activeId = activeSorteoObj?.id ? String(activeSorteoObj.id) : "";
     const todayStr = getTodayString();
+    const tasa = config?.tasa_cambio || 36.5;
 
-    // ── ÁMBITO DEL TECHO: POR SORTEO ACTIVO Y POR CICLO ACTUAL ──────────
-    // Solo suman las ventas de ESTE sorteo (por ID) emitidas hoy. Al cerrarse
-    // el sorteo, el conteo se reinicia y el número vuelve con techo completo.
-    const sorteosCfg = config?.sorteos || [];
-    const findSorteoCfg = (rawId: any, nombre: any, jg: any) => {
-      if (rawId !== undefined && rawId !== null && String(rawId) !== "") {
-        const byId = sorteosCfg.find((s: any) => String(s.id) === String(rawId));
-        if (byId) return byId;
-      }
-      if (nombre) {
-        const byNombreJuego = sorteosCfg.find((s: any) => s.nombre === nombre && (!jg || s.juego === jg));
-        if (byNombreJuego) return byNombreJuego;
-        const byNombre = sorteosCfg.find((s: any) => s.nombre === nombre);
-        if (byNombre) return byNombre;
-      }
-      return null;
-    };
+    const soldByNumber: SoldByNumber = {};
+    for (const v of sales) {
+      if (!v || isTicketCancelled(v)) continue;
+      if (getTicketCycleDate(v) !== todayStr) continue;
+      const ticketSorteoId = String((v as any).id_sorteo || "").trim();
+      const sameSorteo = activeId
+        ? (ticketSorteoId
+            ? (ticketSorteoId === activeId || ticketSorteoId === selectedSorteo)
+            : (String(v.juego || "") === selectedJuego && v.sorteo === selectedSorteo))
+        : (ticketSorteoId
+            ? (ticketSorteoId === selectedSorteo || ticketSorteoId === String(activeSorteoObj?.id || ""))
+            : (String(v.juego || "") === selectedJuego && v.sorteo === selectedSorteo));
+      if (!sameSorteo) continue;
+      addTicketToSoldByNumber(soldByNumber, v, selectedJuego, tasa);
+    }
 
-    const activeCfg = findSorteoCfg(undefined, selectedSorteo, selectedJuego) || activeSorteoObj;
-    const activeSorteoKey = String(activeCfg?.id || `${selectedJuego}|${selectedSorteo}`);
+    const currentInputAmount = Number(montoPago) || 0;
+    const hasCurrentInput = Boolean(numeroJugado) && currentInputAmount > 0;
+    const plays = jugadas.map((j: any) => ({
+      numero: j.numero,
+      monto: Number(j.monto) || 0
+    }));
+    if (hasCurrentInput) {
+      plays.push({ numero: numeroJugado, monto: currentInputAmount });
+    }
+    if (plays.length === 0) return null;
 
-    const isInActiveSorteoCycle = (v: any): boolean => {
-      // 1. Mismo sorteo (instancia activa)
-      const saleCfg = findSorteoCfg(v.id_sorteo, v.sorteo, v.juego);
-      const sameSorteo = saleCfg && saleCfg.id
-        ? String(saleCfg.id) === activeSorteoKey
-        : Boolean(v.sorteo && v.sorteo === selectedSorteo && v.juego && String(v.juego).toLowerCase() === String(selectedJuego).toLowerCase());
-      if (!sameSorteo) return false;
-
-      // 2. Ciclo actual (hoy): al cerrar el sorteo, el conteo vuelve a 0
-      const saleFecha = (typeof v.timestamp_servidor === "string" && v.timestamp_servidor)
-        ? v.timestamp_servidor.substring(0, 10)
-        : (typeof v.fecha_venta === "string" ? v.fecha_venta : "");
-      return saleFecha === todayStr;
-    };
-
-    const matchingSales = sales.filter((v: any) => {
-      if (v.anulado) return false;
-
-      // ÁMBITO POR SORTEO: nunca suma ventas de otro sorteo ni de ciclos ya cerrados
-      if (!isInActiveSorteoCycle(v)) return false;
-
-      // Match game
-      const limitJuego = matchedLimit.juego || "";
-      if (limitJuego && limitJuego !== "TODOS" && String(v.juego || "").toLowerCase() !== limitJuego.toLowerCase()) return false;
-
-      // Match number (normalizado)
-      const limitNum = matchedLimit.numero ?? matchedLimit.numero_jugado ?? "TODOS";
-      if (limitNum !== "TODOS") {
-        const padLimitNum = normalizeNumeroForGame(limitNum, selectedJuego);
-        const matchesLegacy = normalizeNumeroForGame(v.numero_jugado, selectedJuego) === padLimitNum;
-        const matchesJugadas = v.jugadas && v.jugadas.some((j: any) => normalizeNumeroForGame(j.numero, selectedJuego) === padLimitNum);
-        if (!matchesLegacy && !matchesJugadas) return false;
-      }
-
-      // Match Seller — techo individual: solo consume el vendedor asignado
-      const limitSellerId = matchedLimit.id_vendedor || matchedLimit.vendedorId || "";
-      if (limitSellerId && limitSellerId !== "TODOS" && v.id_vendedor !== limitSellerId) return false;
-
-      return true;
+    const evaluation = evaluateLimits({
+      juego: selectedJuego,
+      sorteo: selectedSorteo,
+      idSorteo: activeId,
+      horaSorteo: (activeSorteoObj as any)?.hora_sorteo,
+      pais: selectedPais,
+      vendedorId: user.id,
+      moneda,
+      tasaCambio: tasa,
+      jugadas: plays,
+      limits,
+      soldByNumber
     });
+    if (!evaluation) return null;
 
-    // Sum matching plays/sales to C$
-    const totalPrevSalesCs = matchingSales.reduce((sum: number, v: any) => {
-      const limitNum = matchedLimit.numero ?? matchedLimit.numero_jugado ?? "TODOS";
-      if (limitNum !== "TODOS") {
-        const padLimitNum = normalizeNumeroForGame(limitNum, selectedJuego);
-        if (v.jugadas && v.jugadas.length > 0) {
-          const matchedJugadas = v.jugadas.filter((j: any) =>
-            normalizeNumeroForGame(j.numero, selectedJuego) === padLimitNum
-          );
-          const amtInCs = matchedJugadas.reduce((s: number, j: any) => {
-            const monto = Number(j.monto) || 0;
-            return s + (v.moneda === "C$" ? monto : monto * (config?.tasa_cambio || 36));
-          }, 0);
-          return sum + amtInCs;
-        } else {
-          // Legacy ticket sin jugadas[]: NO podemos descomponer monto_pago por número.
-          // monto_pago incluye TODAS las jugadas del ticket, omitir para no inflar el límite.
-          return sum;
-        }
-      } else {
-        // limitNum === "TODOS" (Global limit for game/seller/etc)
-        const amtInCs = v.moneda === "C$" ? v.monto_pago : v.monto_pago * (config?.tasa_cambio || 36);
-        return sum + amtInCs;
-      }
-    }, 0);
-
-    // Accumulated cart total for this number matching the limit criteria
-    const limitNum = matchedLimit.numero ?? matchedLimit.numero_jugado ?? "TODOS";
-    const cartMatchingSum = jugadas
-      .filter(j => limitNum === "TODOS" || normalizeNumeroForGame(j.numero, selectedJuego) === normalizeNumeroForGame(limitNum, selectedJuego))
-      .reduce((sum, j) => sum + (moneda === "C$" ? j.monto : j.monto * (config?.tasa_cambio || 36)), 0);
-
-    const numericAmount = Number(montoPago) || 0;
-    const currentInputCs = moneda === "C$" ? numericAmount : numericAmount * (config?.tasa_cambio || 36);
-    const requestedMontoCs = cartMatchingSum + currentInputCs;
-    const disponibleCs = Math.max(0, limitMontoCs - totalPrevSalesCs - cartMatchingSum - currentInputCs);
-    const isExceeded = (totalPrevSalesCs + requestedMontoCs) > limitMontoCs;
+    const ruleNumeroRaw = String(evaluation.rule?.numero ?? evaluation.rule?.numero_jugado ?? "TODOS").trim();
+    const ruleNumero = ruleNumeroRaw.toUpperCase() === "TODOS"
+      ? "TODOS"
+      : normalizeNumeroForGame(ruleNumeroRaw, selectedJuego);
+    const currentInputIncluded = hasCurrentInput && (
+      ruleNumero === "TODOS" ||
+      normalizeNumeroForGame(numeroJugado, selectedJuego) === ruleNumero
+    );
+    const currentInputCs = currentInputIncluded ? convertToCs(currentInputAmount, moneda, tasa) : 0;
+    const cartMatchingSum = Math.max(0, evaluation.requestedMontoCs - currentInputCs);
 
     return {
-      limitMontoCs,
-      totalPrevSalesCs,
-      requestedMontoCs,
+      limitMontoCs: evaluation.limitMontoCs,
+      totalPrevSalesCs: evaluation.totalPrevSalesCs,
+      requestedMontoCs: evaluation.requestedMontoCs,
       cartMatchingSum,
-      disponibleCs,
-      isExceeded,
-      rule: matchedLimit
+      disponibleCs: evaluation.disponibleCs,
+      isExceeded: evaluation.isExceeded,
+      rule: evaluation.rule,
+      numero: evaluation.numero
     };
-  };
+  }
 
   limitCheckResult = getRealTimeLimitCheck();
   isLimitBlocked = limitCheckResult?.isExceeded || false;

@@ -3,7 +3,7 @@
 ## Stack
 - **Frontend**: React 19 + TypeScript + Vite + TailwindCSS v4
 - **Backend**: Express (server.ts) → esbuild → `dist/server.cjs`
-- **Database**: Firestore (named DB `ai-studio-puntodeventadelo-99bc134f-793f-40a0-acdb-49f626766fdc`, project `rapigestion-2`)
+- **Database**: Firestore project `rapigestion-2`, base nombrada `ai-studio-puntodeventadelo-99bc134f-793f-40a0-acdb-49f626766fdc` por defecto (override con `FIRESTORE_DATABASE_ID` / `VITE_FIRESTORE_DATABASE_ID`)
 - **Deploy**: Firebase App Hosting (`apphosting.yaml` + Secret Manager)
 
 ## Dependencias clave (package.json)
@@ -40,7 +40,8 @@ npx tsc server.ts --noEmit --esModuleInterop --resolveJsonModule --moduleResolut
 - `saveToDB(options)` escribe SOLO lo indicado: `users`, `cierres`, `fcm`, `configFields` (campos quirúrgicos de `configuracion/general`), `resumenes`, `cobrosAdmin`, `pagosComision`. Tickets se escriben atómicamente por endpoint.
 - **Guard anti-pérdida**: `configuracion/general` NO se escribe hasta haber sido leída de Firestore (`configLoadedFromFirestore`). Si no se puede leer, la mutación responde 503 y no se guarda, evitando sobrescribir sorteos con defaults.
 - `ensureConfigFresh(ms)` relee config en endpoints de lectura/venta; `ensureConfigForMutation(res)` relee antes de mutar arreglos de config.
-- Colecciones Firestore: `usuarios`, `configuracion`, `tickets`, `cierres_caja`, `resumenes_diarios`, `cobros_admin`, `pagos_comision`
+- Colecciones Firestore: `usuarios`, `configuracion`, `tickets`, `cierres_caja`, `resumenes_diarios`, `cobros_admin`, `pagos_comision`, `limites_consumo`
+- `limites_consumo`: agregado atómico por sorteo/día/número (y `__TOTAL__`) con `total_cs` y `por_vendedor`; lo mantiene el backend en transacciones (`POST /api/ventas`, anulación y edición de fechas)
 - `configuracion/general` contiene: sorteos, tasa_cambio, cobros, ingresos, resultados, pagos_comision
 - `configuracion/fcm` contiene: tokens FCM para push notifications
 - Índices compuestos en `firestore.indexes.json`:
@@ -62,8 +63,10 @@ const firebaseAdmin: any = (() => {
 })();
 ```
 - **NO** `applicationDefault()`, **NO** `service-account.json` en producción, **NO** rutas de archivos
-- `getFirestoreInstance()` usa DB nombrada via env: `FIRESTORE_DATABASE_ID` (fallback a DB de producción)
-- `FIREBASE_CONFIG_JSON` se inyecta vía Secret Manager en App Hosting
+- `getFirestoreInstance()` usa la DB indicada por `FIRESTORE_DATABASE_ID` (fallback `ai-studio-puntodeventadelo-99bc134f-793f-40a0-acdb-49f626766fdc`)
+- `FIREBASE_PROJECT_ID` usa env con fallback `rapigestion-2`
+- `FIREBASE_CONFIG_JSON` se inyecta vía Secret Manager en App Hosting (`FIREBASE_SERVICE_ACCOUNT_SECRET`) con el service account de `rapigestion-2`
+- Cliente web: `VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_PROJECT_ID`, `VITE_FIREBASE_STORAGE_BUCKET`, `VITE_FIREBASE_MESSAGING_SENDER_ID`, `VITE_FIREBASE_APP_ID`, `VITE_FIRESTORE_DATABASE_ID` (ver `.env.example`)
 - dotenv carga `.env.local` SOLO en desarrollo (`NODE_ENV !== "production"`)
 
 ## CORS (server.ts)
@@ -106,10 +109,14 @@ runConfig:
   minInstances: 0
   maxInstances: 2
 env:
+  - variable: FIREBASE_PROJECT_ID
+    value: rapigestion-2
+  - variable: FIRESTORE_DATABASE_ID
+    value: ai-studio-puntodeventadelo-99bc134f-793f-40a0-acdb-49f626766fdc
   - variable: FIREBASE_CONFIG_JSON
     secret: FIREBASE_SERVICE_ACCOUNT_SECRET
 ```
-- `FIRESTORE_DATABASE_ID` se puede sobreescribir en `.env.local` para apuntar a DB de prueba
+- `FIRESTORE_DATABASE_ID` se puede sobreescribir en `.env.local` para apuntar a una DB de prueba
 
 ## Frontend — Data Flow
 - **App.tsx**: lazy-load de las 3 interfaces con `React.lazy` + `<Suspense>` (code splitting)
@@ -119,6 +126,7 @@ env:
 - `config?.sorteos?.find/filter` (optional chaining en todo VendedorInterface)
 - `simulatedSupervisorId` permite al admin ver la vista de cualquier supervisor
 - **Cierre de caja**: `POST /api/cierres` suma solo tickets de la fecha (Firestore + legacy por `timestamp_servidor`), excluye anulados/cancelados y limita al vendedor a cerrar su propia caja. `VendedorInterface` usa un listener dedicado de los tickets de HOY del vendedor (sin el límite global de 500) para que el total mostrado coincida con el registrado.
+- **Config Firebase**: proyecto `rapigestion-2`; credenciales web por `VITE_FIREBASE_*`; Admin por `FIREBASE_CONFIG_JSON` (Secret Manager) + emisión de Custom Token (`firebaseToken`) en `/api/login` y `/api/auth/me` para `signInWithCustomToken`.
 
 ## Finance Engine (src/lib/finance-engine.ts)
 **Fuente única de verdad para cálculos financieros**. Importar SIEMPRE desde aquí.
@@ -188,7 +196,8 @@ Consulta Firestore directamente para rangos de fecha (histórico completo):
 | `src/lib/sorteo-utils.ts` | Utilidades de sorteos y días habilitados |
 | `src/lib/firebase.ts` | Firebase client init (named DB) |
 | `src/hooks/useFacturacion.ts` | Hook para facturación con consultas Firestore por rango |
-| `firestore.rules` | `allow read, write: if request.auth != null;` |
+| `firestore.rules` | `allow read: if request.auth != null; allow write: if false;` (escrituras solo backend Admin SDK) |
+| `src/lib/limit-engine.ts` | Motor compartido `evaluateLimits`, normalización, conversión C$ y helpers de agregados |
 | `firestore.indexes.json` | Índices compuestos en colección tickets |
 
 ## Impresión Térmica (ESC/POS)
@@ -204,7 +213,9 @@ Consulta Firestore directamente para rangos de fecha (histórico completo):
 ## Reglas de Negocio (Anti-Fraude)
 - Cada venta usa timestamp del servidor (no del cliente)
 - Cierre automático 5 min antes del sorteo (venta bloqueada)
-- **Anulación**: bloqueada después de `hora_sorteo` (no `hora_cierre`). Admin siempre puede anular.
+- **Anulación**: bloqueada después de `hora_sorteo` (no `hora_cierre`). Admin siempre puede anular. Requiere sesión (`checkAuth`); el rol se toma del token, no del body.
+- **Techos**: `evaluateLimits` se ejecuta dentro de la transacción de `POST /api/ventas` contra agregados Firestore; el cliente solo hace pre-check. Reglas por `id_sorteo` (fallback nombre), `TODOS`, vendedor, país, juego y hora; excluye anulados/cancelados.
+- **Escrituras cliente**: bloqueadas en `firestore.rules`; pagos manuales (`/api/ventas/:id/registrar-pago`) y edición de fechas (`/api/tickets/:id/fechas`) pasan por endpoints server.
 - Selector de hora deshabilita opciones pasadas
 - Formato de entrada validado por juego (2 dígitos Diaria/Terminación2, 3 Jugá3/Pega3, 4 Premia2, fecha Fechas)
 - País → Tipo de Sorteo → Hora del Sorteo (flujo obligatorio)

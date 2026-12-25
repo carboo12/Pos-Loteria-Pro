@@ -4,11 +4,24 @@ import path from "path";
 import fs from "fs";
 import crypto from "crypto";
 import bcrypt from "bcryptjs";
+import { getAuth } from "firebase-admin/auth";
 import { getFirestore, FieldValue } from "firebase-admin/firestore";
 import { getMessaging } from "firebase-admin/messaging";
 import { createRequire } from "node:module";
 import dotenv from "dotenv";
-import { createClient } from "@supabase/supabase-js";
+import { normalizeNumeroForGame } from "./src/lib/game-utils";
+import {
+  evaluateLimits,
+  resolveLimitAmount,
+  addTicketToSoldByNumber,
+  getTicketCycleDate,
+  getTicketPlaysCs,
+  isTicketCancelled,
+  convertToCs,
+  TOTAL_CONSUMPTION_KEY,
+  type SoldByNumber,
+  type LimitRule
+} from "./src/lib/limit-engine";
 
 // ─── ENVIRONMENT: load .env.local ONLY for local development ────────
 // App Hosting inyecta FIREBASE_CONFIG_JSON via Secret Manager — NO usa archivos.
@@ -40,12 +53,6 @@ if (!firebaseAdmin) {
 
 const app = express();
 const activePaymentLocks = new Set<string>();
-const getSupabaseAdminClient = () => {
-  const url = process.env.SUPABASE_URL;
-  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!url || !serviceRoleKey) return null;
-  return createClient(url, serviceRoleKey, { auth: { persistSession: false, autoRefreshToken: false } });
-};
 
 // Identificador de instancia para rastrear en logs qué proceso escribe/lee.
 // App Hosting puede tener varias instancias simultáneas (maxInstances: 2).
@@ -241,26 +248,6 @@ function checkAuth(allowedRoles?: string[]) {
 
 const requireAdmin = checkAuth(["administrador"]);
 
-const requireSupabaseAdmin: express.RequestHandler = async (req, res, next) => {
-  const client = getSupabaseAdminClient();
-  if (!client) return res.status(503).json({ error: "La administración de Supabase no está configurada en el servidor." });
-  const token = req.headers.authorization?.startsWith("Bearer ") ? req.headers.authorization.slice(7) : "";
-  if (!token) return res.status(401).json({ error: "Sesión de Supabase requerida." });
-  try {
-    const { data: { user }, error: authError } = await client.auth.getUser(token);
-    if (authError || !user) return res.status(401).json({ error: "Sesión de Supabase inválida o expirada." });
-    const { data: profile, error: profileError } = await client.from("profiles").select("rol,estado").eq("id", user.id).single();
-    if (profileError || !profile || profile.estado !== "activo") return res.status(403).json({ error: "Perfil administrativo inactivo o no disponible." });
-    if (!["admin", "administrador"].includes(profile.rol)) return res.status(403).json({ error: "Se requiere rol de administrador." });
-    (req as any).supabaseAdminClient = client;
-    (req as any).supabaseActor = user;
-    return next();
-  } catch (error) {
-    console.error("[Supabase Admin] Error validando sesión:", error);
-    return res.status(500).json({ error: "No se pudo validar la sesión administrativa." });
-  }
-};
-
 
 
 function isJuega4Game(juego: string): boolean {
@@ -275,15 +262,6 @@ function isJuega4Game(juego: string): boolean {
     clean.startsWith("JUEGA 4 ") ||
     clean.startsWith("JUEGA4 ")
   );
-}
-
-/**
- * Normaliza un número para techos/comparaciones. Solo Juega 4 cambia la
- * longitud (4 dígitos); el resto conserva el padStart(2) histórico.
- */
-function normalizeNumeroForGame(numero: any, juego: string): string {
-  const digits = isJuega4Game(juego) ? 4 : 2;
-  return String(numero ?? "").padStart(digits, "0");
 }
 
 function numbersMatchForGame(a: any, b: any, juego: string): boolean {
@@ -360,16 +338,19 @@ app.use((req, res, next) => {
 });
 
 // ─── FIREBASE CONFIGURATION (env-configurable) ──────────────────────
-const FIREBASE_PROJECT_ID = "rapigestion-2";
-// En desarrollo, sobreescribe FIRESTORE_DATABASE_ID en .env.local
-// para apuntar a una base de datos de prueba. Por defecto → producción.
-const FIRESTORE_DATABASE_ID = process.env.FIRESTORE_DATABASE_ID || "ai-studio-puntodeventadelo-99bc134f-793f-40a0-acdb-49f626766fdc";
+// Proyecto activo en producción: rapigestion-2.
+// App Hosting inyecta el service account vía FIREBASE_CONFIG_JSON (Secret Manager).
+const FIREBASE_PROJECT_ID = (process.env.FIREBASE_PROJECT_ID || "").trim() || "rapigestion-2";
+const FIRESTORE_DATABASE_ID =
+  (process.env.FIRESTORE_DATABASE_ID || "").trim() ||
+  "ai-studio-puntodeventadelo-99bc134f-793f-40a0-acdb-49f626766fdc";
 const NODE_ENV = process.env.NODE_ENV || "development";
 console.log(`[Firebase] Proyecto: ${FIREBASE_PROJECT_ID} | Database: ${FIRESTORE_DATABASE_ID} | Entorno: ${NODE_ENV}`);
 
 function getFirestoreInstance() {
-  const firestoreDb = getFirestore(FIRESTORE_DATABASE_ID);
-  return firestoreDb;
+  return FIRESTORE_DATABASE_ID === "(default)"
+    ? getFirestore()
+    : getFirestore(FIRESTORE_DATABASE_ID);
 }
 
 function getLocalDateString(date = new Date()): string {
@@ -982,6 +963,22 @@ function initFirebaseAdmin(): boolean {
   return false;
 }
 
+// Emite un Custom Token de Firebase Auth para que el cliente satisfaga
+// `allow read: if request.auth != null` en firestore.rules durante onSnapshot.
+async function createFirebaseCustomToken(user: { id: string; rol?: string }): Promise<string | null> {
+  if (!initFirebaseAdmin()) return null;
+  const uid = String(user?.id || "").trim();
+  if (!uid) return null;
+  const claims = user?.rol ? { rol: String(user.rol) } : undefined;
+  try {
+    const adminAuth = typeof firebaseAdmin?.auth === "function" ? firebaseAdmin.auth() : getAuth();
+    return await adminAuth.createCustomToken(uid, claims);
+  } catch (err: any) {
+    console.error(`[Auth] No se pudo emitir firebaseToken para uid="${uid}":`, err?.message || err);
+    return null;
+  }
+}
+
 // Broadcast to active SSE clients
 function broadcastToSSE(notification: any) {
   const dataString = `data: ${JSON.stringify(notification)}\n\n`;
@@ -1108,8 +1105,8 @@ app.get("/api/reloj", (req, res) => {
 // ─── LOGIN ENDPOINT (Firestore-direct con logs garantizados) ──────────
 app.post("/api/login", async (req, res) => {
   const ts = getNicaraguaISOString();
-  const { username, password } = req.body || {};
-  const loginName = String(username || "").trim();
+  const { email, username, usuario, password } = req.body || {};
+  const loginIdentifier = String(email ?? username ?? usuario ?? "").trim();
 
   // Logs con process.stdout.write para garantizar que aparecen en Cloud Logging
   const log = (msg: string) => {
@@ -1119,14 +1116,14 @@ app.post("/api/login", async (req, res) => {
   };
 
   log(`════════════════════════════════════════`);
-  log(`Buscando en colección: 'usuarios', username: "${loginName}"`);
+  log(`Buscando en colección: 'usuarios', identificador: "${loginIdentifier}"`);
 
-  if (!loginName || !password) {
-    log(`RECHAZADO 400: campos vacíos (username=${!!loginName}, password=${!!password})`);
-    return res.status(400).json({ error: "Nombre de usuario y contraseña son requeridos." });
+  if (!loginIdentifier || !password) {
+    log(`RECHAZADO 400: campos vacíos (identificador=${!!loginIdentifier}, password=${!!password})`);
+    return res.status(400).json({ error: "Usuario/email y contraseña son requeridos." });
   }
 
-  const usernameLower = loginName.toLowerCase();
+  const emailLower = loginIdentifier.toLowerCase();
 
   // ─── PASO 1: Intentar Firebase Admin ──────────────────────────────
   const adminReady = initFirebaseAdmin();
@@ -1139,18 +1136,39 @@ app.post("/api/login", async (req, res) => {
     return res.status(503).json({ error: "Servidor sin conexión a base de datos. Contacte al administrador." });
   }
 
-  // ─── PASO 2: Buscar exclusivamente por username ───────────────────
+  // ─── PASO 2: Buscar en Firestore por campo 'email' ───────────────
   const firestoreDb = getFirestoreInstance();
   let userDoc: any = null;
   let user: any = null;
+  let sourceField = "";
 
   try {
-    log(`Consultando Firestore por username.`);
-    const byUsuario = await firestoreDb.collection("usuarios").where("usuario", "==", usernameLower).get();
-    log(`¿Documento encontrado?: ${!byUsuario.empty} (${byUsuario.size} resultado(s))`);
-    if (!byUsuario.empty) userDoc = byUsuario.docs[0];
+    log(`Consultando Firestore: collection('usuarios').where('email','==','${emailLower}')`);
+    const byEmail = await firestoreDb.collection('usuarios').where('email', '==', emailLower).get();
+    log(`¿Documento encontrado?: ${!byEmail.empty} (${byEmail.size} resultado(s))`);
+
+    if (!byEmail.empty) {
+      userDoc = byEmail.docs[0];
+      sourceField = "email";
+    }
   } catch (err: any) {
-    log(`ERROR en query Firestore (username): ${err.message}`);
+    log(`ERROR en query Firestore (email): ${err.message}`);
+  }
+
+  // ─── PASO 3: Si no encontró por email, buscar por campo 'usuario' ─
+  if (!userDoc) {
+    try {
+      log(`Consultando Firestore: collection('usuarios').where('usuario','==','${emailLower}')`);
+      const byUsuario = await firestoreDb.collection('usuarios').where('usuario', '==', emailLower).get();
+      log(`¿Documento encontrado?: ${!byUsuario.empty} (${byUsuario.size} resultado(s))`);
+
+      if (!byUsuario.empty) {
+        userDoc = byUsuario.docs[0];
+        sourceField = "usuario";
+      }
+    } catch (err: any) {
+      log(`ERROR en query Firestore (usuario): ${err.message}`);
+    }
   }
 
   // ─── PASO 4: Listar todos los documentos para diagnóstico ─────────
@@ -1161,7 +1179,7 @@ app.post("/api/login", async (req, res) => {
       log(`Total documentos en colección 'usuarios': ${allDocs.size}`);
       allDocs.forEach((d: any) => {
         const data = d.data();
-        log(`  → doc ${d.id}: username="${data.usuario || "N/A"}", activo=${data.activo}, password=${data.password ? "SÍ" : "NO"}`);
+        log(`  → doc ${d.id}: email="${data.email || "N/A"}", usuario="${data.usuario || "N/A"}", activo=${data.activo}, password=${data.password ? "SÍ" : "NO"}`);
       });
     } catch (err: any) {
       log(`ERROR listando documentos: ${err.message}`);
@@ -1172,9 +1190,8 @@ app.post("/api/login", async (req, res) => {
 
   // ─── PASO 5: Usuario encontrado — preparar datos ─────────────────
   user = { id: userDoc.id, ...userDoc.data() };
-  const storedEmail = user.email;
-  user.email = `${String(user.usuario || "").toLowerCase()}@app.local`;
-  log(`Usuario encontrado (@${user.usuario}). Validando contraseña...`);
+  log(`Usuario encontrado. Validando password...`);
+  log(`Estructura de usuario recibida: ${JSON.stringify({ ...user, password: "***" })}`);
 
   if (!user.activo) {
     log(`USUARIO DESACTIVADO (activo=false) → 403`);
@@ -1191,14 +1208,14 @@ app.post("/api/login", async (req, res) => {
   }
 
   const isBcrypt = user.password.startsWith("$2");
-  log(`Contraseña almacenada: ${isBcrypt ? "hash bcrypt" : "formato legado"}`);
+  log(`Hash stored: "${user.password.substring(0, 24)}..." (len=${user.password.length}, tipo=${isBcrypt ? "bcrypt" : "texto_plano"})`);
 
   let isMatch = false;
   let wasPlaintext = false;
 
   if (isBcrypt) {
     isMatch = bcrypt.compareSync(password, user.password);
-    log(`Comparación bcrypt completada → ${isMatch}`);
+    log(`bcrypt.compareSync("${password}", "${user.password.substring(0, 20)}...") → ${isMatch}`);
   } else {
     isMatch = user.password === password;
     wasPlaintext = isMatch;
@@ -1209,12 +1226,6 @@ app.post("/api/login", async (req, res) => {
     log(`Error: La comparación de password devolvió false.`);
     log(`════════════════════════════════════════`);
     return res.status(401).json({ error: "Credenciales incorrectas." });
-  }
-
-  if (storedEmail !== user.email) {
-    await firestoreDb.collection("usuarios").doc(user.id).update({ email: user.email }).catch((error: any) => {
-      log(`No se pudo normalizar el correo interno legado: ${error?.message || error}`);
-    });
   }
 
   // ─── PASO 7: Migración texto plano → bcrypt ──────────────────────
@@ -1242,20 +1253,34 @@ app.post("/api/login", async (req, res) => {
   }
 
   const sessionToken = createSession(safeUser);
-  log(`LOGIN EXITOSO → id=${user.id}, username=@${user.usuario}, rol=${user.rol}`);
+  const firebaseToken = await createFirebaseCustomToken(safeUser);
+  if (!firebaseToken) {
+    log(`ERROR 503: No se pudo emitir firebaseToken para uid=${user.id}. Verifique FIREBASE_CONFIG_JSON.`);
+    log(`════════════════════════════════════════`);
+    return res.status(503).json({
+      error: "No se pudo emitir el token de lectura de Firebase. Verifique las credenciales del servidor."
+    });
+  }
+  log(`LOGIN EXITOSO → id=${user.id}, usuario=${user.usuario || "N/A"}, email=${user.email}, rol=${user.rol}`);
   log(`════════════════════════════════════════`);
 
-  res.json({ success: true, user: safeUser, localToken: sessionToken, message: "Autenticación exitosa" });
+  res.json({
+    success: true,
+    user: safeUser,
+    localToken: sessionToken,
+    firebaseToken,
+    message: "Autenticación exitosa"
+  });
 });
 
 // ─── AUTH ENDPOINTS (Custom auth with bcrypt + Firestore) ────────────
 
-// Validar sesión actual — usado por el frontend para rehidratación
-app.get("/api/auth/me", checkAuth(), (req, res) => {
+// Validar sesión actual — usado por el frontend para rehidratación y renovación de Firebase Auth
+app.get("/api/auth/me", checkAuth(), async (req, res) => {
   try {
     const sessionUser = (req as any).user;
     // Re-validar que el usuario sigue existiendo y activo en la DB
-    const freshUser = db.usuarios.find((u: any) => u.id === sessionUser.id);
+    const freshUser = db.usuarios.find((u: any) => u.id === sessionUser.id) || sessionUser;
     if (!freshUser) {
       const token = req.headers.authorization?.split(" ")[1];
       if (token) destroySession(token);
@@ -1267,7 +1292,13 @@ app.get("/api/auth/me", checkAuth(), (req, res) => {
       return res.status(403).json({ error: "Cuenta desactivada. Sesión cerrada." });
     }
     const { password: _, ...safeUser } = freshUser;
-    res.json({ success: true, user: safeUser });
+    const firebaseToken = await createFirebaseCustomToken(safeUser);
+    if (!firebaseToken) {
+      return res.status(503).json({
+        error: "No se pudo emitir el token de lectura de Firebase. Intente nuevamente."
+      });
+    }
+    res.json({ success: true, user: safeUser, firebaseToken });
   } catch (err) {
     console.error("[Auth Me] Error:", err);
     res.status(500).json({ error: "Error al validar sesión." });
@@ -1277,10 +1308,10 @@ app.get("/api/auth/me", checkAuth(), (req, res) => {
 // Registro protegido — solo administradores pueden crear usuarios
 app.post("/api/auth/register", requireAdmin, async (req, res) => {
   try {
-    const { nombre, usuario, password, rol, region, id_supervisor } = req.body;
+    const { nombre, usuario, email, password, rol, region, id_supervisor } = req.body;
 
-    if (!nombre || !usuario || !password) {
-      return res.status(400).json({ error: "Nombre, usuario y contraseña son requeridos." });
+    if (!nombre || !usuario || !email || !password) {
+      return res.status(400).json({ error: "Nombre, usuario, email y contraseña son requeridos." });
     }
 
     if (password.length < 6) {
@@ -1290,6 +1321,10 @@ app.post("/api/auth/register", requireAdmin, async (req, res) => {
     const usernameLower = usuario.trim().toLowerCase();
     if (db.usuarios.some((u: any) => u.usuario.toLowerCase() === usernameLower)) {
       return res.status(400).json({ error: `El nickname "${usuario}" ya está en uso.` });
+    }
+
+    if (db.usuarios.some((u: any) => u.email && u.email.toLowerCase() === email.trim().toLowerCase())) {
+      return res.status(400).json({ error: `El email "${email}" ya está registrado.` });
     }
 
     const prefix = "U-";
@@ -1306,7 +1341,7 @@ app.post("/api/auth/register", requireAdmin, async (req, res) => {
       nombre: nombre.trim(),
       usuario: usernameLower,
       rol: resolvedRol,
-      email: `${usernameLower}@app.local`,
+      email: email.trim(),
       password: bcrypt.hashSync(password, 10),
       estado: "activo" as const,
       conexion: "offline" as const,
@@ -1373,10 +1408,17 @@ app.post("/api/auth/change-password", checkAuth(), async (req, res) => {
     // Se reemite un token nuevo para que la sesión actual pueda continuar.
     user.sesion_ver = (Number(user.sesion_ver) || 0) + 1;
     user.password = bcrypt.hashSync(newPassword, 10);
-    saveToDB({ users: [user] });
+    user.requiereCambioPassword = false;
+    await saveToDB({ users: [user] });
 
     const refreshedToken = createSession(user);
-    res.json({ success: true, message: "Contraseña actualizada correctamente.", localToken: refreshedToken });
+    const firebaseToken = await createFirebaseCustomToken(user);
+    res.json({
+      success: true,
+      message: "Contraseña actualizada correctamente.",
+      localToken: refreshedToken,
+      ...(firebaseToken ? { firebaseToken } : {})
+    });
   } catch (err) {
     console.error("[Auth ChangePassword] Error:", err);
     res.status(500).json({ error: "Error interno al cambiar contraseña." });
@@ -1405,7 +1447,7 @@ app.post("/api/setup-admin", async (req, res) => {
     return res.status(403).json({ success: false, message: "Ya existe un administrador en el sistema." });
   }
 
-  const adminEmail = "admin@app.local";
+  const adminEmail = req.body.email || "admin@sistema.com";
   const adminPassword = req.body.password || "Admin123456!";
 
   let userInDb = db.usuarios.find((u: any) => u.email.toLowerCase() === adminEmail.toLowerCase());
@@ -1439,144 +1481,22 @@ app.post("/api/setup-admin", async (req, res) => {
 });
 
 // Users
-app.get("/api/supabase/admin/users", requireSupabaseAdmin, async (req, res) => {
-  const client = (req as any).supabaseAdminClient;
-  const { data: profiles, error } = await client.from("profiles").select("*").order("nombre");
-  if (error) return res.status(500).json({ error: "No se pudo cargar el directorio de usuarios." });
-  const users = (profiles || []).map((profile: any) => ({
-    id: profile.id, nombre: profile.nombre, usuario: profile.usuario, rol: profile.rol,
-    estado: profile.estado, activo: profile.estado === "activo", conexion: "offline",
-    region: profile.region, email: profile.email, id_supervisor: profile.id_supervisor || "",
-    vendedoresAsignados: (profiles || []).filter((seller: any) => seller.id_supervisor === profile.id).map((seller: any) => seller.id),
-  }));
-  return res.json(users);
-});
-
-app.post("/api/supabase/admin/users", requireSupabaseAdmin, async (req, res) => {
-  const client = (req as any).supabaseAdminClient;
-  const { nombre, usuario, username, rol, region, password, estado, id_supervisor, vendedoresAsignados } = req.body || {};
-  const usernameLower = String(username || usuario || "").trim().toLowerCase();
-  const internalEmail = `${usernameLower}@app.local`;
-  const allowedRoles = ["vendedor", "supervisor", "administrador", "admin"];
-  const allowedRegions = ["Nicaragua", "Costa Rica", "Honduras", "El Salvador"];
-  if (!nombre || !/^[a-z0-9_]{2,40}$/.test(usernameLower) || !allowedRoles.includes(rol) || !allowedRegions.includes(region) || typeof password !== "string" || password.length < 8) {
-    return res.status(400).json({ error: "Nombre, username válido, rol, región y contraseña de al menos 8 caracteres son requeridos." });
-  }
-  const { data: duplicate } = await client.from("profiles").select("id").eq("usuario", usernameLower).maybeSingle();
-  if (duplicate) return res.status(409).json({ error: "Ese nombre de usuario ya está registrado." });
-  const { data: created, error: authError } = await client.auth.admin.createUser({
-    email: internalEmail, password, email_confirm: true, user_metadata: { username: usernameLower },
-  });
-  if (authError || !created.user) return res.status(400).json({ error: authError?.message || "No se pudo crear la cuenta." });
-  const normalizedRole = rol === "admin" ? "admin" : rol;
-  const profile = {
-    id: created.user.id, nombre: String(nombre).trim(), usuario: usernameLower,
-    rol: normalizedRole, estado: estado === "inactivo" ? "inactivo" : "activo",
-    region, email: internalEmail, id_supervisor: id_supervisor || null,
-  };
-  const { data: saved, error: profileError } = await client.from("profiles").insert(profile).select("*").single();
-  if (profileError) {
-    await client.auth.admin.deleteUser(created.user.id);
-    return res.status(400).json({ error: profileError.message });
-  }
-  if (normalizedRole === "supervisor" && Array.isArray(vendedoresAsignados) && vendedoresAsignados.length) {
-    await client.from("profiles").update({ id_supervisor: saved.id }).in("id", vendedoresAsignados).eq("rol", "vendedor");
-  }
-  return res.status(201).json({
-    id: saved.id, nombre: saved.nombre, usuario: saved.usuario, rol: saved.rol, estado: saved.estado,
-    activo: saved.estado === "activo", conexion: "offline", region: saved.region, email: saved.email,
-    id_supervisor: saved.id_supervisor || "", vendedoresAsignados: vendedoresAsignados || [],
-  });
-});
-
-app.put("/api/supabase/admin/users/:id", requireSupabaseAdmin, async (req, res) => {
-  const client = (req as any).supabaseAdminClient;
-  const { id } = req.params;
-  const { data: existing, error: lookupError } = await client.from("profiles").select("*").eq("id", id).single();
-  if (lookupError || !existing) return res.status(404).json({ error: "Usuario no encontrado." });
-  const body = req.body || {};
-  const patch: Record<string, any> = {};
-  if (body.nombre !== undefined) patch.nombre = String(body.nombre).trim();
-  if (body.rol !== undefined && ["vendedor", "supervisor", "administrador", "admin"].includes(body.rol)) patch.rol = body.rol;
-  if (body.estado !== undefined) patch.estado = body.estado === "activo" ? "activo" : "inactivo";
-  if (body.activo !== undefined && body.estado === undefined) patch.estado = body.activo ? "activo" : "inactivo";
-  if (body.region !== undefined && ["Nicaragua", "Costa Rica", "Honduras", "El Salvador"].includes(body.region)) patch.region = body.region;
-  if (body.id_supervisor !== undefined) patch.id_supervisor = body.id_supervisor || null;
-  if (body.usuario !== undefined) {
-    const usernameLower = String(body.usuario).trim().toLowerCase();
-    if (!/^[a-z0-9_]{2,40}$/.test(usernameLower)) return res.status(400).json({ error: "Nombre de usuario inválido." });
-    const { data: duplicate } = await client.from("profiles").select("id").eq("usuario", usernameLower).neq("id", id).maybeSingle();
-    if (duplicate) return res.status(409).json({ error: "Ese nombre de usuario ya está registrado." });
-    const internalEmail = `${usernameLower}@app.local`;
-    const { error: authError } = await client.auth.admin.updateUserById(id, { email: internalEmail, email_confirm: true });
-    if (authError) return res.status(400).json({ error: authError.message });
-    patch.usuario = usernameLower;
-    patch.email = internalEmail;
-  }
-  const { data: saved, error } = await client.from("profiles").update(patch).eq("id", id).select("*").single();
-  if (error) return res.status(400).json({ error: error.message });
-  if (Array.isArray(body.vendedoresAsignados) && (saved.rol === "supervisor" || existing.rol === "supervisor")) {
-    const { data: sellers } = await client.from("profiles").select("id").eq("rol", "vendedor");
-    const assigned = new Set(body.vendedoresAsignados.map(String));
-    for (const seller of sellers || []) {
-      const shouldAssign = assigned.has(seller.id);
-      await client.from("profiles").update({ id_supervisor: shouldAssign ? id : null }).eq("id", seller.id).eq("id_supervisor", id);
-      if (shouldAssign) await client.from("profiles").update({ id_supervisor: id }).eq("id", seller.id);
-    }
-  }
-  return res.json({
-    id: saved.id, nombre: saved.nombre, usuario: saved.usuario, rol: saved.rol, estado: saved.estado,
-    activo: saved.estado === "activo", conexion: "offline", region: saved.region, email: saved.email,
-    id_supervisor: saved.id_supervisor || "", vendedoresAsignados: body.vendedoresAsignados || [],
-  });
-});
-
-app.delete("/api/supabase/admin/users/:id", requireSupabaseAdmin, async (req, res) => {
-  const client = (req as any).supabaseAdminClient;
-  const { error } = await client.from("profiles").update({ estado: "inactivo" }).eq("id", req.params.id);
-  if (error) return res.status(400).json({ error: error.message });
-  return res.json({ success: true, message: "Usuario desactivado." });
-});
-
-app.put("/api/supabase/admin/users/:id/password", requireSupabaseAdmin, async (req, res) => {
-  const client = (req as any).supabaseAdminClient;
-  const { newPassword } = req.body || {};
-  if (typeof newPassword !== "string" || newPassword.length < 8) {
-    return res.status(400).json({ error: "La contraseña nueva debe tener al menos 8 caracteres." });
-  }
-  const { data: profile, error: lookupError } = await client.from("profiles").select("id").eq("id", req.params.id).single();
-  if (lookupError || !profile) return res.status(404).json({ error: "Usuario no encontrado." });
-  const { error } = await client.auth.admin.updateUserById(profile.id, { password: newPassword });
-  if (error) return res.status(400).json({ error: error.message });
-  return res.json({ success: true });
-});
-
 app.get("/api/usuarios", (req, res) => {
   const safeUsers = db.usuarios.map((u: any) => {
     const { password, ...safeUser } = u;
-    return { ...safeUser, email: `${String(u.usuario || "").toLowerCase()}@app.local` };
+    return safeUser;
   });
   res.json(safeUsers);
 });
 
-app.put("/api/usuarios/:id/password", requireAdmin, async (req, res) => {
-  const user = db.usuarios.find((item: any) => item.id === req.params.id);
-  if (!user) return res.status(404).json({ error: "Usuario no encontrado." });
-  const { newPassword } = req.body || {};
-  if (typeof newPassword !== "string" || newPassword.length < 8) {
-    return res.status(400).json({ error: "La contraseña nueva debe tener al menos 8 caracteres." });
+app.post("/api/usuarios", requireAdmin, async (req, res) => {
+  const { nombre, usuario, rol, email, password, estado, region, id_supervisor, vendedoresAsignados } = req.body;
+  if (!nombre || !rol || !email || !usuario || !password) {
+    return res.status(400).json({ error: "Nombre, Usuario (nickname), Contraseña, Rol y Correo son campos obligatorios." });
   }
-  user.password = bcrypt.hashSync(newPassword, 10);
-  user.sesion_ver = (Number(user.sesion_ver) || 0) + 1;
-  user.requiereCambioPassword = false;
-  await saveToDB({ users: [user] });
-  return res.json({ success: true });
-});
 
-app.post("/api/usuarios", requireAdmin, (req, res) => {
-  const { nombre, usuario, rol, password, estado, region, id_supervisor, vendedoresAsignados } = req.body;
-  if (!nombre || !rol || !usuario || !password) {
-    return res.status(400).json({ error: "Nombre, username, contraseña y rol son requeridos." });
+  if (String(password).trim().length < 6) {
+    return res.status(400).json({ error: "La contraseña debe tener al menos 6 caracteres." });
   }
 
   // Ensure unique username (usuario)
@@ -1601,8 +1521,8 @@ app.post("/api/usuarios", requireAdmin, (req, res) => {
     nombre: nombre.trim(),
     usuario: usernameLower,
     rol: resolvedRol,
-    email: `${usernameLower}@app.local`,
-    password: password.trim(),
+    email: email.trim(),
+    password: bcrypt.hashSync(String(password).trim(), 10),
     estado: isActivo ? "activo" : "inactivo",
     conexion: "offline",
     activo: isActivo,
@@ -1612,23 +1532,41 @@ app.post("/api/usuarios", requireAdmin, (req, res) => {
     requiereCambioPassword: true
   };
 
-  if (newUser.password) { newUser.password = bcrypt.hashSync(newUser.password, 10); }
   db.usuarios.push(newUser);
 
+  const modifiedUsers: ServerUsuario[] = [newUser];
   // If this is a supervisor and has assigned vendors, update those vendors' supervisor ID
   if (newUser.rol === "supervisor" && newUser.vendedoresAsignados.length > 0) {
     db.usuarios.forEach((u: any) => {
       if (u.rol === "vendedor" && newUser.vendedoresAsignados.includes(u.id)) {
         u.id_supervisor = id;
+        modifiedUsers.push(u);
       }
     });
   }
 
-  saveToDB({ users: [newUser] });
-  res.status(201).json(newUser);
+  await saveToDB({ users: modifiedUsers });
+  const { password: _, ...safeNewUser } = newUser;
+  res.status(201).json(safeNewUser);
 });
 
-app.put("/api/usuarios/:id", requireAdmin, (req, res) => {
+app.put("/api/usuarios/:id/password", requireAdmin, async (req, res) => {
+  const user = db.usuarios.find((u: any) => u.id === req.params.id);
+  if (!user) {
+    return res.status(404).json({ error: "Usuario no encontrado" });
+  }
+  const nextPwd = String(req.body?.newPassword ?? req.body?.password ?? "").trim();
+  if (nextPwd.length < 6) {
+    return res.status(400).json({ error: "La contraseña debe tener al menos 6 caracteres." });
+  }
+  user.password = bcrypt.hashSync(nextPwd, 10);
+  user.sesion_ver = (Number(user.sesion_ver) || 0) + 1;
+  user.requiereCambioPassword = false;
+  await saveToDB({ users: [user] });
+  return res.json({ success: true, message: "Contraseña actualizada correctamente." });
+});
+
+app.put("/api/usuarios/:id", requireAdmin, async (req, res) => {
   const { id } = req.params;
   const user = db.usuarios.find((u: any) => u.id === id);
 
@@ -1637,6 +1575,15 @@ app.put("/api/usuarios/:id", requireAdmin, (req, res) => {
   }
 
   const { nombre, usuario, rol, email, password, estado, region, id_supervisor, vendedoresAsignados, activo } = req.body;
+
+  if (typeof password === "string" && password.trim().length > 0) {
+    if (password.trim().length < 6) {
+      return res.status(400).json({ error: "La contraseña debe tener al menos 6 caracteres." });
+    }
+    user.password = bcrypt.hashSync(password.trim(), 10);
+    user.sesion_ver = (Number(user.sesion_ver) || 0) + 1;
+    user.requiereCambioPassword = false;
+  }
 
   if (usuario !== undefined) {
     const usernameLower = usuario.trim().toLowerCase();
@@ -1647,7 +1594,7 @@ app.put("/api/usuarios/:id", requireAdmin, (req, res) => {
   }
 
   if (nombre !== undefined) user.nombre = nombre.trim();
-  user.email = `${String(user.usuario || "").toLowerCase()}@app.local`;
+  if (email !== undefined) user.email = email.trim();
   if (rol !== undefined) {
     user.rol = rol === "admin" || rol === "administrador" ? "administrador" : (rol === "supervisor" ? "supervisor" : "vendedor");
   }
@@ -1689,8 +1636,9 @@ app.put("/api/usuarios/:id", requireAdmin, (req, res) => {
     }
   });
 
-  saveToDB({ users: true });
-  res.json(user);
+  await saveToDB({ users: true });
+  const { password: _, ...safeUser } = user;
+  res.json(safeUser);
 });
 
 app.delete("/api/usuarios/:id", requireAdmin, (req, res) => {
@@ -1748,13 +1696,22 @@ app.post("/api/limites-numeros", requireAdmin, async (req, res) => {
     montoMaximo,
     hora_limite,
     numero_jugado,
-    techo_dinero
+    techo_dinero,
+    id_sorteo
   } = req.body;
 
-  const resolvedJuego = juego || sorteo || "TODOS";
-  const resolvedNumero = numero !== undefined ? numero : (numero_jugado !== undefined ? numero_jugado : "TODOS");
-  const resolvedMonto = max_monto !== undefined ? Number(max_monto) : (montoMaximo !== undefined ? Number(montoMaximo) : (techo_dinero !== undefined ? Number(techo_dinero) : 0));
+  const resolvedJuego = String(juego || sorteo || "TODOS").trim() || "TODOS";
+  const rawNumero = String(numero !== undefined ? numero : (numero_jugado !== undefined ? numero_jugado : "TODOS")).trim() || "TODOS";
+  const resolvedNumero = rawNumero.toUpperCase() === "TODOS"
+    ? "TODOS"
+    : normalizeNumeroForGame(rawNumero, resolvedJuego);
+  const resolvedMonto = resolveLimitAmount({ max_monto, montoMaximo, techo_dinero });
+  if (!Number.isFinite(resolvedMonto) || resolvedMonto <= 0) {
+    return res.status(400).json({ error: "max_monto debe ser un número finito mayor a cero." });
+  }
   const resolvedVendedor = id_vendedor || vendedorId || "";
+  const resolvedSorteoId = String(id_sorteo || "").trim();
+  const resolvedHora = String(hora || hora_limite || "TODOS").trim() || "TODOS";
 
   const newLimit = {
     id: "lim_" + Math.random().toString(36).substring(2, 9),
@@ -1766,17 +1723,18 @@ app.post("/api/limites-numeros", requireAdmin, async (req, res) => {
     // extra granular keys
     vendedorId: resolvedVendedor,
     pais: pais || "",
-    sorteo: sorteo || resolvedJuego,
-    hora: hora || hora_limite || "TODOS",
+    sorteo: String(sorteo || "TODOS").trim() || "TODOS",
+    ...(resolvedSorteoId ? { id_sorteo: resolvedSorteoId } : {}),
+    hora: resolvedHora,
     montoMaximo: resolvedMonto,
     techo_dinero: resolvedMonto,
     numero_jugado: resolvedNumero,
-    hora_limite: hora || hora_limite || "TODOS"
+    hora_limite: resolvedHora
   };
 
   db.configuracion.limites_numeros = db.configuracion.limites_numeros || [];
   db.configuracion.limites_numeros.push(newLimit);
-  saveToDB({ configFields: ["limites_numeros"] });
+  await saveToDB({ configFields: ["limites_numeros"] });
   res.status(201).json(newLimit);
 });
 
@@ -1796,7 +1754,8 @@ app.put("/api/limites-numeros/:id", requireAdmin, async (req, res) => {
     montoMaximo,
     hora_limite,
     numero_jugado,
-    techo_dinero
+    techo_dinero,
+    id_sorteo
   } = req.body;
 
   db.configuracion.limites_numeros = db.configuracion.limites_numeros || [];
@@ -1806,12 +1765,20 @@ app.put("/api/limites-numeros/:id", requireAdmin, async (req, res) => {
     return res.status(404).json({ error: "Límite no encontrado." });
   }
 
-  const resolvedJuego = juego || sorteo || "TODOS";
-  const resolvedNumero = numero !== undefined ? numero : (numero_jugado !== undefined ? numero_jugado : "TODOS");
-  const resolvedMonto = max_monto !== undefined ? Number(max_monto) : (montoMaximo !== undefined ? Number(montoMaximo) : (techo_dinero !== undefined ? Number(techo_dinero) : 0));
+  const resolvedJuego = String(juego || sorteo || "TODOS").trim() || "TODOS";
+  const rawNumero = String(numero !== undefined ? numero : (numero_jugado !== undefined ? numero_jugado : "TODOS")).trim() || "TODOS";
+  const resolvedNumero = rawNumero.toUpperCase() === "TODOS"
+    ? "TODOS"
+    : normalizeNumeroForGame(rawNumero, resolvedJuego);
+  const resolvedMonto = resolveLimitAmount({ max_monto, montoMaximo, techo_dinero });
+  if (!Number.isFinite(resolvedMonto) || resolvedMonto <= 0) {
+    return res.status(400).json({ error: "max_monto debe ser un número finito mayor a cero." });
+  }
   const resolvedVendedor = id_vendedor || vendedorId || "";
+  const resolvedSorteoId = String(id_sorteo || "").trim();
+  const resolvedHora = String(hora || hora_limite || "TODOS").trim() || "TODOS";
 
-  const updatedLimit = {
+  const updatedLimit: any = {
     ...db.configuracion.limites_numeros[index],
     juego: resolvedJuego,
     numero: resolvedNumero,
@@ -1819,16 +1786,18 @@ app.put("/api/limites-numeros/:id", requireAdmin, async (req, res) => {
     id_vendedor: resolvedVendedor,
     vendedorId: resolvedVendedor,
     pais: pais || "",
-    sorteo: sorteo || resolvedJuego,
-    hora: hora || hora_limite || "TODOS",
+    sorteo: String(sorteo || "TODOS").trim() || "TODOS",
+    hora: resolvedHora,
     montoMaximo: resolvedMonto,
     techo_dinero: resolvedMonto,
     numero_jugado: resolvedNumero,
-    hora_limite: hora || hora_limite || "TODOS"
+    hora_limite: resolvedHora
   };
+  if (resolvedSorteoId) updatedLimit.id_sorteo = resolvedSorteoId;
+  else delete updatedLimit.id_sorteo;
 
   db.configuracion.limites_numeros[index] = updatedLimit;
-  saveToDB({ configFields: ["limites_numeros"] });
+  await saveToDB({ configFields: ["limites_numeros"] });
   res.json(updatedLimit);
 });
 
@@ -1841,7 +1810,7 @@ app.delete("/api/limites-numeros", requireAdmin, async (req, res) => {
     return res.status(400).json({ error: "Límite ID es requerido." });
   }
   db.configuracion.limites_numeros = (db.configuracion.limites_numeros || []).filter((l: any) => l.id !== id);
-  saveToDB({ configFields: ["limites_numeros"] });
+  await saveToDB({ configFields: ["limites_numeros"] });
   res.json({ success: true, message: "Límite eliminado." });
 });
 
@@ -1850,7 +1819,7 @@ app.delete("/api/limites-numeros/:id", requireAdmin, async (req, res) => {
 
   const id = req.params.id || req.query.id;
   db.configuracion.limites_numeros = (db.configuracion.limites_numeros || []).filter((l: any) => l.id !== id);
-  saveToDB({ configFields: ["limites_numeros"] });
+  await saveToDB({ configFields: ["limites_numeros"] });
   res.json({ success: true, message: "Límite eliminado." });
 });
 
@@ -2584,9 +2553,336 @@ app.get("/api/ventas", async (req, res) => {
   res.json(db.ventas);
 });
 
+const LIMITES_CONSUMO_COLLECTION = "limites_consumo";
+
+/**
+ * ID determinístico del agregado de consumo: sorteo + fecha de ciclo + número
+ * (o TOTAL_CONSUMPTION_KEY para el total del sorteo). Se codifica cada parte
+ * para evitar "/" u otros caracteres inválidos en IDs de documento.
+ */
+function buildLimitConsumptionDocId(sorteoId: string, fecha: string, numeroKey: string): string {
+  return encodeURIComponent(JSON.stringify([
+    String(sorteoId ?? ""),
+    String(fecha ?? ""),
+    String(numeroKey ?? "")
+  ]));
+}
+
+function ticketMatchesAggregateSorteo(ticket: any, sorteoId: string, juego: string, sorteoNombre: string): boolean {
+  const ticketSorteoId = String(ticket?.id_sorteo ?? "").trim();
+  const ticketJuego = String(ticket?.id_juego ?? ticket?.juego ?? "").trim();
+  if (ticketSorteoId && ticketSorteoId === sorteoId) return true;
+  if (ticketSorteoId && ticketSorteoId === sorteoNombre && ticketJuego === juego) return true;
+  return ticketJuego === juego && String(ticket?.sorteo ?? "").trim() === sorteoNombre;
+}
+
+function inferPaisFromSorteo(sorteo: any): string {
+  const direct = String(sorteo?.pais ?? "").trim();
+  if (direct) return direct;
+  const nombre = String(sorteo?.nombre ?? "");
+  if (/\(NI\)/i.test(nombre)) return "Nicaragua";
+  if (/\(HN\)/i.test(nombre)) return "Honduras";
+  if (/\(SV\)/i.test(nombre)) return "El Salvador";
+  if (/\(LP\)/i.test(nombre)) return "La Primera";
+  if (/\(CR\)/i.test(nombre)) return "Costa Rica";
+  return "";
+}
+
+function normalizeAggregateConsumption(raw: any): { totalCs: number; porVendedor: Record<string, number> } {
+  const totalNumber = Number(raw?.total_cs);
+  const totalCs = Number.isFinite(totalNumber) ? totalNumber : 0;
+  const porVendedor: Record<string, number> = {};
+  const source = raw?.por_vendedor;
+  if (source && typeof source === "object") {
+    for (const [sellerId, amount] of Object.entries(source)) {
+      const numeric = Number(amount);
+      if (Number.isFinite(numeric)) porVendedor[String(sellerId)] = numeric;
+    }
+  }
+  return { totalCs, porVendedor };
+}
+
+/**
+ * Identidad de agregado que corresponde a un ticket: sorteo, fecha de ciclo,
+ * juego y C$ por número (excluye tickets anulados/cancelados).
+ */
+function buildTicketAggregateIdentity(ticket: any): {
+  fecha: string;
+  sorteoId: string;
+  juego: string;
+  perNumber: SoldByNumber;
+  numberKeys: string[];
+} {
+  const fecha = getTicketCycleDate(ticket);
+  const juego = String(ticket?.id_juego || ticket?.juego || "").trim();
+  let sorteoId = String(ticket?.id_sorteo || "").trim();
+  if (!sorteoId) {
+    const sorteoNombre = String(ticket?.sorteo || "").trim();
+    const matchedSorteo = (db.configuracion.sorteos || []).find((s: any) =>
+      String(s?.nombre || "").trim() === sorteoNombre &&
+      (!juego || String(s?.juego || "").trim() === juego)
+    );
+    sorteoId = String(matchedSorteo?.id || sorteoNombre).trim();
+  }
+  const tasa = Number(ticket?.tasa_cambio_aplicada) || Number(db.configuracion.tasa_cambio) || 36.5;
+  const perNumber: SoldByNumber = {};
+  if (fecha && sorteoId && juego && !isTicketCancelled(ticket)) {
+    addTicketToSoldByNumber(perNumber, ticket, juego, tasa);
+  }
+  const numberKeys = Object.keys(perNumber).filter((numero) => numero && numero !== TOTAL_CONSUMPTION_KEY);
+  return { fecha, sorteoId, juego, perNumber, numberKeys };
+}
+
+function adjustAggregateConsumption(
+  raw: any,
+  perNumber: SoldByNumber,
+  numberKeys: string[],
+  sign: 1 | -1
+): { totalCs: number; porVendedor: Record<string, number> } {
+  const base = normalizeAggregateConsumption(raw);
+  let totalCs = base.totalCs;
+  const porVendedor: Record<string, number> = { ...base.porVendedor };
+
+  for (const numero of numberKeys) {
+    const playAgg = perNumber[numero];
+    if (!playAgg) continue;
+    totalCs += sign * (Number(playAgg.totalCs) || 0);
+    for (const [sellerId, amount] of Object.entries(playAgg.porVendedor || {})) {
+      porVendedor[sellerId] = (Number(porVendedor[sellerId]) || 0) + sign * (Number(amount) || 0);
+    }
+  }
+
+  totalCs = Math.max(0, totalCs);
+  if (Math.abs(totalCs) < 0.005) totalCs = 0;
+  for (const sellerId of Object.keys(porVendedor)) {
+    const adjusted = Math.max(0, porVendedor[sellerId]);
+    if (Math.abs(adjusted) < 0.005) delete porVendedor[sellerId];
+    else porVendedor[sellerId] = adjusted;
+  }
+  return { totalCs, porVendedor };
+}
+
+function buildAdjustedAggregateWrite(
+  snap: any,
+  perNumber: SoldByNumber,
+  numberKeys: string[],
+  metadata: { sorteoId: string; fecha: string; numero: string; juego: string },
+  nowIso: string,
+  sign: 1 | -1
+): Record<string, any> | null {
+  if (!snap?.exists) return null;
+  const raw = snap.data() || {};
+  const adjusted = adjustAggregateConsumption(raw, perNumber, numberKeys, sign);
+  return {
+    id_sorteo: raw.id_sorteo ?? metadata.sorteoId,
+    fecha: raw.fecha ?? metadata.fecha,
+    numero: raw.numero ?? metadata.numero,
+    juego: raw.juego ?? metadata.juego,
+    total_cs: adjusted.totalCs,
+    por_vendedor: adjusted.porVendedor,
+    actualizado_en: nowIso
+  };
+}
+
+/**
+ * Anula un ticket y libera su consumo de techos en la misma transacción.
+ * Solo ajusta agregados existentes (nunca crea documentos parciales).
+ */
+async function findTicketRefByAnyId(firestoreDb: any, id: string): Promise<{ ref: any; id: string } | null> {
+  const directRef = firestoreDb.collection("tickets").doc(id);
+  const directSnap = await directRef.get();
+  if (directSnap.exists) return { ref: directRef, id: directSnap.id };
+  for (const field of ["id_ticket", "numero_ticket", "firma_digital"]) {
+    const candidates = field === "firma_digital" ? [id, id.toUpperCase()] : [id];
+    for (const candidate of Array.from(new Set(candidates))) {
+      const snap = await firestoreDb.collection("tickets").where(field, "==", candidate).limit(1).get();
+      if (!snap.empty) {
+        const docSnap = snap.docs[0];
+        return { ref: docSnap.ref, id: docSnap.id };
+      }
+    }
+  }
+  return null;
+}
+
+async function cancelTicketAtomic(firestoreDb: any, docId: string, nowIso: string): Promise<void> {
+  const ticketRef = firestoreDb.collection("tickets").doc(docId);
+  await firestoreDb.runTransaction(async (transaction: any) => {
+    const ticketSnap = await transaction.get(ticketRef);
+    if (!ticketSnap.exists) {
+      const err: any = new Error("Ticket no encontrado.");
+      err.statusCode = 404;
+      throw err;
+    }
+    const latest = ticketSnap.data();
+    if (isTicketCancelled(latest)) {
+      const err: any = new Error("Este ticket ya se encuentra anulado.");
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const identity = buildTicketAggregateIdentity(latest);
+    if (identity.numberKeys.length > 0 && identity.fecha) {
+      const aggregateCollection = firestoreDb.collection(LIMITES_CONSUMO_COLLECTION);
+      const totalRef = aggregateCollection.doc(
+        buildLimitConsumptionDocId(identity.sorteoId, identity.fecha, TOTAL_CONSUMPTION_KEY)
+      );
+      const numberRefs = identity.numberKeys.map((numero) =>
+        aggregateCollection.doc(buildLimitConsumptionDocId(identity.sorteoId, identity.fecha, numero))
+      );
+      const [totalSnap, ...numberSnaps] = await transaction.getAll(totalRef, ...numberRefs);
+
+      const totalWrite = buildAdjustedAggregateWrite(
+        totalSnap,
+        identity.perNumber,
+        identity.numberKeys,
+        { sorteoId: identity.sorteoId, fecha: identity.fecha, numero: TOTAL_CONSUMPTION_KEY, juego: identity.juego },
+        nowIso,
+        -1
+      );
+      if (totalWrite) transaction.set(totalRef, totalWrite);
+
+      numberRefs.forEach((ref: any, index: number) => {
+        const numero = identity.numberKeys[index];
+        const write = buildAdjustedAggregateWrite(
+          numberSnaps[index],
+          identity.perNumber,
+          [numero],
+          { sorteoId: identity.sorteoId, fecha: identity.fecha, numero, juego: identity.juego },
+          nowIso,
+          -1
+        );
+        if (write) transaction.set(ref, write);
+      });
+    }
+
+    transaction.update(ticketRef, {
+      anulado: true,
+      estado: "anulado",
+      timestamp_anulacion: nowIso
+    });
+  });
+}
+
+/**
+ * Edita fechas de un ticket (admin). Si cambia la fecha de ciclo, mueve su
+ * consumo de techos: resta en agregados existentes de la fecha vieja y suma
+ * en los existentes de la nueva. Los ausentes se sembrarán luego desde tickets.
+ */
+async function editTicketDatesAtomic(
+  firestoreDb: any,
+  docId: string,
+  updates: Record<string, string>,
+  nowIso: string
+): Promise<Record<string, any>> {
+  const ticketRef = firestoreDb.collection("tickets").doc(docId);
+  return firestoreDb.runTransaction(async (transaction: any) => {
+    const ticketSnap = await transaction.get(ticketRef);
+    if (!ticketSnap.exists) {
+      const err: any = new Error("Ticket no encontrado.");
+      err.statusCode = 404;
+      throw err;
+    }
+    const latest = ticketSnap.data();
+    const nextTicket = { ...latest, ...updates };
+    const oldDate = getTicketCycleDate(latest);
+    const newDate = getTicketCycleDate(nextTicket);
+    const identity = buildTicketAggregateIdentity(latest);
+
+    if (
+      !isTicketCancelled(latest) &&
+      identity.numberKeys.length > 0 &&
+      oldDate &&
+      newDate &&
+      oldDate !== newDate
+    ) {
+      const aggregateCollection = firestoreDb.collection(LIMITES_CONSUMO_COLLECTION);
+      const oldTotalRef = aggregateCollection.doc(
+        buildLimitConsumptionDocId(identity.sorteoId, oldDate, TOTAL_CONSUMPTION_KEY)
+      );
+      const oldNumberRefs = identity.numberKeys.map((numero) =>
+        aggregateCollection.doc(buildLimitConsumptionDocId(identity.sorteoId, oldDate, numero))
+      );
+      const newTotalRef = aggregateCollection.doc(
+        buildLimitConsumptionDocId(identity.sorteoId, newDate, TOTAL_CONSUMPTION_KEY)
+      );
+      const newNumberRefs = identity.numberKeys.map((numero) =>
+        aggregateCollection.doc(buildLimitConsumptionDocId(identity.sorteoId, newDate, numero))
+      );
+
+      const oldSnaps = await transaction.getAll(oldTotalRef, ...oldNumberRefs);
+      const newSnaps = await transaction.getAll(newTotalRef, ...newNumberRefs);
+      const oldTotalSnap = oldSnaps[0];
+      const oldNumberSnaps = oldSnaps.slice(1);
+      const newTotalSnap = newSnaps[0];
+      const newNumberSnaps = newSnaps.slice(1);
+
+      const oldTotalWrite = buildAdjustedAggregateWrite(
+        oldTotalSnap,
+        identity.perNumber,
+        identity.numberKeys,
+        { sorteoId: identity.sorteoId, fecha: oldDate, numero: TOTAL_CONSUMPTION_KEY, juego: identity.juego },
+        nowIso,
+        -1
+      );
+      if (oldTotalWrite) transaction.set(oldTotalRef, oldTotalWrite);
+
+      oldNumberRefs.forEach((ref: any, index: number) => {
+        const numero = identity.numberKeys[index];
+        const write = buildAdjustedAggregateWrite(
+          oldNumberSnaps[index],
+          identity.perNumber,
+          [numero],
+          { sorteoId: identity.sorteoId, fecha: oldDate, numero, juego: identity.juego },
+          nowIso,
+          -1
+        );
+        if (write) transaction.set(ref, write);
+      });
+
+      const newTotalWrite = buildAdjustedAggregateWrite(
+        newTotalSnap,
+        identity.perNumber,
+        identity.numberKeys,
+        { sorteoId: identity.sorteoId, fecha: newDate, numero: TOTAL_CONSUMPTION_KEY, juego: identity.juego },
+        nowIso,
+        1
+      );
+      if (newTotalWrite) transaction.set(newTotalRef, newTotalWrite);
+
+      newNumberRefs.forEach((ref: any, index: number) => {
+        const numero = identity.numberKeys[index];
+        const write = buildAdjustedAggregateWrite(
+          newNumberSnaps[index],
+          identity.perNumber,
+          [numero],
+          { sorteoId: identity.sorteoId, fecha: newDate, numero, juego: identity.juego },
+          nowIso,
+          1
+        );
+        if (write) transaction.set(ref, write);
+      });
+    }
+
+    transaction.update(ticketRef, updates);
+    return { ...latest, ...updates };
+  });
+}
+
 app.post("/api/ventas", checkAuth(), async (req, res) => {
   const { juego, sorteo, id_sorteo, numero_jugado, monto_pago, moneda, id_vendedor, nombre_cliente,
           premio_posible_cs, jugadas, fecha_venta } = req.body;
+
+  // Identidad: un vendedor solo puede vender con su propio id_vendedor.
+  // Administradores y supervisores pueden registrar ventas a nombre de otro.
+  const sessionUser = (req as any).user;
+  const sessionRole = String(sessionUser?.rol || "").toLowerCase();
+  const canSellForOthers = ["administrador", "admin", "supervisor"].includes(sessionRole);
+  if (!canSellForOthers && String(id_vendedor || "") !== String(sessionUser?.id || "")) {
+    return res.status(403).json({
+      error: "No está autorizado para registrar ventas a nombre de otro vendedor."
+    });
+  }
 
   // Alinear sorteos/tasa/techos con Firestore (otra instancia pudo cambiarlos).
   // Si la configuración no se puede leer, NO se vende: evita aceptar tickets
@@ -2634,9 +2930,14 @@ app.post("/api/ventas", checkAuth(), async (req, res) => {
     const montoJugadaCs = moneda === "C$"
       ? Number(j.monto) || 0
       : (Number(j.monto) || 0) * tasaCambio;
+    if (!Number.isFinite(montoJugadaCs) || montoJugadaCs <= 0) {
+      return res.status(400).json({
+        error: `VENTA RECHAZADA: Monto de jugada inválido para el número "${j.numero}".`
+      });
+    }
     if (montoJugadaCs > MAX_MONTO_POR_NUMERO_CS) {
       return res.status(400).json({
-        error: `VENTA RECHAZADA (LÍMITE GENERAL): No se puede apostar más de C$ ${MAX_MONTO_POR_NUMERO_CS} por número. El número "${j.numero}" excede el techo (${moneda} ${Number(j.monto)}).`
+        error: `VENTA RECHAZADA (LÍMITE GENERAL): No se puede apostar mǭs de C$ ${MAX_MONTO_POR_NUMERO_CS} por nǧmero. El nǧmero "${j.numero}" excede el techo (${moneda} ${Number(j.monto)}).`
       });
     }
   }
@@ -2663,6 +2964,16 @@ app.post("/api/ventas", checkAuth(), async (req, res) => {
   if (!selectedSorteo) {
     return res.status(400).json({
       error: `VENTA RECHAZADA: No se encontró el sorteo "${sorteo}" (id: ${id_sorteo || "N/A"}) en la configuración del servidor.`
+    });
+  }
+  if (String(selectedSorteo.juego || "").trim() !== String(juego || "").trim()) {
+    return res.status(400).json({
+      error: `VENTA RECHAZADA: El sorteo seleccionado no corresponde al juego "${juego}".`
+    });
+  }
+  if (String(selectedSorteo.nombre || "").trim() !== String(sorteo || "").trim()) {
+    return res.status(400).json({
+      error: `VENTA RECHAZADA: El sorteo seleccionado no coincide con "${sorteo}".`
     });
   }
 
@@ -2696,213 +3007,27 @@ app.post("/api/ventas", checkAuth(), async (req, res) => {
     }
   }
 
-  // 2.5 LIMIT CHECK (Techo de venta granular)
-  const limits = db.configuracion.limites_numeros || [];
-
-  // Helper to format 24h string to standard AM/PM format
-  const formatHourToAmPm = (timeStr: string): string => {
-    if (!timeStr) return "";
-    const parts = timeStr.split(":");
-    let hour = parseInt(parts[0], 10);
-    const min = parts[1] || "00";
-    if (isNaN(hour)) return timeStr;
-    const ampm = hour >= 12 ? "PM" : "AM";
-    hour = hour % 12;
-    if (hour === 0) hour = 12;
-    return `${hour}:${min} ${ampm}`;
-  };
-
-  // ── ÁMBITO DEL TECHO: POR SORTEO ACTIVO Y POR CICLO ACTUAL ──────────
-  // El conteo de un techo SOLO considera las ventas de ESTE sorteo (por ID)
-  // emitidas durante el ciclo en curso (fecha local de hoy). Al cerrarse el
-  // sorteo y entrar el siguiente (otro ID u otro día), el cupo vuelve a estar
-  // completo: nunca se arrastran bloqueos de sorteos ya cerrados.
-  const todayStr = getLocalDateString();
-
-  // Resuelve la configuración de un sorteo a partir de su ID o de su nombre+juego
-  const findSorteoCfg = (rawId: any, nombre: any, jg: any): any => {
-    const sorteosCfg = db.configuracion.sorteos || [];
-    if (rawId !== undefined && rawId !== null && String(rawId) !== "") {
-      const byId = sorteosCfg.find((s: any) => String(s.id) === String(rawId));
-      if (byId) return byId;
-    }
-    if (nombre) {
-      const byNombreJuego = sorteosCfg.find((s: any) => s.nombre === nombre && (!jg || s.juego === jg));
-      if (byNombreJuego) return byNombreJuego;
-      const byNombre = sorteosCfg.find((s: any) => s.nombre === nombre);
-      if (byNombre) return byNombre;
-    }
-    return null;
-  };
-
-  const activeSorteoCfg = findSorteoCfg(selectedSorteo.id, selectedSorteo.nombre, selectedSorteo.juego) || selectedSorteo;
-  const activeSorteoKey = String(activeSorteoCfg.id || `${juego}|${sorteo}`);
-
-  // ¿Este ticket pertenece al sorteo activo Y a su ciclo (día) en curso?
-  const isInActiveSorteoCycle = (v: any): boolean => {
-    // 1. Mismo sorteo (instancia activa) — nunca suma ventas de otro sorteo
-    const saleCfg = findSorteoCfg(v.id_sorteo, v.sorteo, v.juego);
-    const sameSorteo = saleCfg && saleCfg.id
-      ? String(saleCfg.id) === activeSorteoKey
-      : Boolean(v.sorteo && v.sorteo === sorteo && v.juego && String(v.juego).toLowerCase() === String(juego).toLowerCase());
-    if (!sameSorteo) return false;
-
-    // 2. Ciclo actual (hoy): al cerrar el sorteo, el conteo se reinicia
-    const saleFecha = (typeof v.timestamp_servidor === "string" && v.timestamp_servidor)
-      ? v.timestamp_servidor.substring(0, 10)
-      : (typeof v.fecha_venta === "string" ? v.fecha_venta : "");
-    return saleFecha === todayStr;
-  };
-
-  // Monto de un ticket/jugada convertido a C$
-  const toCs = (monto: any, monedaActual: string): number =>
-    monedaActual === "C$" ? Number(monto) || 0 : (Number(monto) || 0) * db.configuracion.tasa_cambio;
-
-  const matchLimitRule = (l: any, numeroDeJugada: string): boolean => {
-    // 1. Match Game
-    const limitJuego = l.juego || "";
-    const gameMatch = !limitJuego || limitJuego === "TODOS" || limitJuego.toLowerCase() === juego.toLowerCase();
-    if (!gameMatch) return false;
-
-    // 2. Match Number (normalizado con padStart)
-    const limitNum = l.numero ?? l.numero_jugado ?? "TODOS";
-    const numMatch = limitNum === "TODOS" || normalizeNumeroForGame(limitNum, juego) === normalizeNumeroForGame(numeroDeJugada, juego);
-    if (!numMatch) return false;
-
-    // 3. Match Seller
-    const limitSellerId = l.id_vendedor || l.vendedorId || "";
-    const sellerMatch = !limitSellerId || limitSellerId === "TODOS" || limitSellerId === id_vendedor;
-    if (!sellerMatch) return false;
-
-    // 4. Match Country/Pais
-    let transPais = req.body.pais || "";
-    if (!transPais && selectedSorteo) {
-      if (selectedSorteo.nombre.includes("(NI)")) transPais = "Nicaragua";
-      else if (selectedSorteo.nombre.includes("(HN)")) transPais = "Honduras";
-      else if (selectedSorteo.nombre.includes("(LP)")) transPais = "La Primera";
-      else if (selectedSorteo.nombre.includes("(CR)")) transPais = "Costa Rica";
-    }
-    const limitPais = l.pais || "";
-    const paisMatch = !limitPais || limitPais === "TODOS" || limitPais.toLowerCase() === transPais.toLowerCase();
-    if (!paisMatch) return false;
-
-    // 5. Match Sorteo
-    const limitSorteoName = l.sorteo || "";
-    const sorteoMatch = !limitSorteoName || limitSorteoName === "TODOS" ||
-      sorteo.toLowerCase().includes(limitSorteoName.toLowerCase()) ||
-      limitSorteoName.toLowerCase().includes(sorteo.toLowerCase());
-    if (!sorteoMatch) return false;
-
-    // 6. Match Sorteo Hour
-    if (selectedSorteo) {
-      const limitHora = (l.hora || l.hora_limite || "").trim().toUpperCase();
-      const transHora = formatHourToAmPm(selectedSorteo.hora_sorteo).toUpperCase();
-      const horaMatch = !limitHora || limitHora === "TODOS" || limitHora === "CUALQUIERA" || limitHora === transHora;
-      if (!horaMatch) return false;
-    }
-
-    return true;
-  };
-
-  // Se evalúa cada número distinto del ticket contra su propio techo
-  const numerosDelTicket = Array.from(new Set(jugadasBody.map((j: any) => String(j.numero))));
-  const techosGlobalesAgregados = new Set<any>();
-  const paresLimiteNumero: { limit: any; numeroDelTicket: string; montoDelNumeroCs: number }[] = [];
-
-  for (const numeroDelTicket of numerosDelTicket) {
-    const montoDelNumeroCs = jugadasBody
-      .filter((j: any) => String(j.numero) === numeroDelTicket)
-      .reduce((s: number, j: any) => s + toCs(j.monto, moneda), 0);
-
-    for (const l of limits.filter((l: any) => matchLimitRule(l, numeroDelTicket))) {
-      const esTechoGlobal = (l.numero ?? l.numero_jugado ?? "TODOS") === "TODOS";
-      if (esTechoGlobal) {
-        if (techosGlobalesAgregados.has(l)) continue;
-        techosGlobalesAgregados.add(l);
-      }
-      paresLimiteNumero.push({ limit: l, numeroDelTicket, montoDelNumeroCs });
-    }
-  }
-
-  for (const { limit: applicableLimit, numeroDelTicket, montoDelNumeroCs } of paresLimiteNumero) {
-    const limitMontoCs = Number(applicableLimit.max_monto ?? applicableLimit.montoMaximo ?? applicableLimit.techo_dinero);
-    const limitNumRegla = applicableLimit.numero ?? applicableLimit.numero_jugado ?? "TODOS";
-
-    // Sum previous active sales of this number — SOLO del sorteo activo y de su ciclo actual
-    const matchingSales = db.ventas.filter((v: any) => {
-      if (v.anulado) return false;
-
-      // ÁMBITO POR SORTEO: nunca suma ventas de otro sorteo ni de ciclos ya cerrados
-      if (!isInActiveSorteoCycle(v)) return false;
-
-      // Match criteria of the limit
-      const limitJuego = applicableLimit.juego || "";
-      if (limitJuego && limitJuego !== "TODOS" && String(v.juego || "").toLowerCase() !== limitJuego.toLowerCase()) return false;
-
-      const limitNum = applicableLimit.numero ?? applicableLimit.numero_jugado ?? "TODOS";
-      if (limitNum !== "TODOS") {
-        const padLimitNum = normalizeNumeroForGame(limitNum, juego);
-        const matchesLegacy = normalizeNumeroForGame(v.numero_jugado, juego) === padLimitNum;
-        const matchesJugadas = v.jugadas && v.jugadas.some((j: any) => normalizeNumeroForGame(j.numero, juego) === padLimitNum);
-        if (!matchesLegacy && !matchesJugadas) return false;
-      }
-
-      // Match Seller — techo individual: solo consume el vendedor asignado
-      const limitSellerId = applicableLimit.id_vendedor || applicableLimit.vendedorId || "";
-      if (limitSellerId && limitSellerId !== "TODOS" && v.id_vendedor !== limitSellerId) return false;
-
-      return true;
-    });
-
-    // Sum matching plays/sales to C$
-    const totalPrevSalesCs = matchingSales.reduce((sum: number, v: any) => {
-      const limitNum = applicableLimit.numero ?? applicableLimit.numero_jugado ?? "TODOS";
-      if (limitNum !== "TODOS") {
-        const padLimitNum = normalizeNumeroForGame(limitNum, juego);
-        if (v.jugadas && v.jugadas.length > 0) {
-          const matchedJugadas = v.jugadas.filter((j: any) =>
-            normalizeNumeroForGame(j.numero, juego) === padLimitNum
-          );
-          const amtInCs = matchedJugadas.reduce((s: number, j: any) => {
-            const monto = Number(j.monto) || 0;
-            return s + (v.moneda === "C$" ? monto : monto * db.configuracion.tasa_cambio);
-          }, 0);
-          return sum + amtInCs;
-        } else {
-          // Legacy ticket sin jugadas[]: NO podemos descomponer monto_pago por número.
-          // Si es un ticket multi-jugada legacy, monto_pago incluye TODAS las jugadas,
-          // así que contarlo inflaría artificialmente el límite del número específico.
-          // Mejor omitirlo (no contarlo) para evitar bloquear ventas legítimas.
-          return sum;
-        }
-      } else {
-        // limitNum === "TODOS" (Global limit for game/seller/etc)
-        const amtInCs = v.moneda === "C$" ? v.monto_pago : v.monto_pago * db.configuracion.tasa_cambio;
-        return sum + amtInCs;
-      }
-    }, 0);
-
-    // Monto solicitado SOLO del número evaluado (nunca el total del ticket multi-jugada)
-    const requestedMontoCs = limitNumRegla === "TODOS"
-      ? toCs(monto_pago, moneda)
-      : montoDelNumeroCs;
-
-    if (totalPrevSalesCs + requestedMontoCs > limitMontoCs) {
-      const availableCs = Math.max(0, limitMontoCs - totalPrevSalesCs);
-      const availableMsg = moneda === "C$"
-        ? `C$ ${availableCs.toFixed(2)}`
-        : `$ ${(availableCs / db.configuracion.tasa_cambio).toFixed(2)}`;
-
-      const limitTypeMsg = (!applicableLimit.id_vendedor || applicableLimit.id_vendedor === "TODOS")
-        ? "GLOBAL" : "INDIVIDUAL (Vendedor)";
-
+  // 2.5 AGREGADO DE TECHOS: claves del sorteo/fecha y montos solicitados en C$
+  const aggregateSorteoId = String(selectedSorteo?.id || id_sorteo || sorteo);
+  const aggregateSorteoName = String(selectedSorteo?.nombre || sorteo);
+  const aggregateJuego = String(selectedSorteo?.juego || juego);
+  const aggregateDate = fecha_venta_servidor;
+  const requestedByNumberCs = new Map<string, number>();
+  for (const j of jugadasBody) {
+    const numeroKey = normalizeNumeroForGame(j.numero, juego);
+    if (!numeroKey || numeroKey === TOTAL_CONSUMPTION_KEY) {
       return res.status(400).json({
-        error: `VENTA RECHAZADA (LÍMITE ${limitTypeMsg}): El número "${numeroDelTicket}" en "${juego}" para el sorteo "${sorteo}" tiene un techo de venta asignado de C$ ${limitMontoCs.toFixed(2)}. Vendido en este sorteo (hoy): C$ ${totalPrevSalesCs.toFixed(2)}. Cupo restante: ${availableMsg}.`
+        error: `VENTA RECHAZADA: Nǧmero de jugada invǭlido "${j.numero}".`
       });
     }
+    const amountCs = convertToCs(j.monto, moneda, tasaCambio);
+    requestedByNumberCs.set(numeroKey, (requestedByNumberCs.get(numeroKey) || 0) + amountCs);
   }
+  const requestedTotalCs = Array.from(requestedByNumberCs.values()).reduce((sum, amount) => sum + amount, 0);
+  let tasaAplicada = tasaCambio;
 
-  // 3. ATOMIC COUNTER: Firestore transaction to get sequential ticket ID (used as doc ID)
+  // 3. ATOMIC COUNTER + LIMIT AGGREGATE: una sola transacción crea el ticket,
+  // incrementa el contador y actualiza techos por número/total del sorteo-día.
   const serverTimeStr = getNicaraguaISOString();
   let numero_ticket = "";
   let ticketDocId = "";
@@ -2914,13 +3039,135 @@ app.post("/api/ventas", checkAuth(), async (req, res) => {
     const configRef = firestoreDb.collection("configuracion").doc("general");
 
     await firestoreDb.runTransaction(async (transaction) => {
-      const configSnap = await transaction.get(configRef);
+      const aggregateCollection = firestoreDb.collection(LIMITES_CONSUMO_COLLECTION);
+      const totalRef = aggregateCollection.doc(
+        buildLimitConsumptionDocId(aggregateSorteoId, aggregateDate, TOTAL_CONSUMPTION_KEY)
+      );
+      const numberKeys = Array.from(requestedByNumberCs.keys());
+      const numberRefs = numberKeys.map((numero) =>
+        aggregateCollection.doc(buildLimitConsumptionDocId(aggregateSorteoId, aggregateDate, numero))
+      );
+
+      // TODAS las lecturas antes de cualquier escritura (requisito Firestore).
+      const [configSnap, totalSnap, ...numberSnaps] = await transaction.getAll(
+        configRef,
+        totalRef,
+        ...numberRefs
+      );
 
       if (!configSnap.exists) {
         throw new Error("configuracion/general no existe en Firestore");
       }
 
       const configData = configSnap.data()!;
+      const tasaTx = Number(configData.tasa_cambio) || tasaCambio;
+      const limitsTx: LimitRule[] = Array.isArray(configData.limites_numeros)
+        ? configData.limites_numeros
+        : [];
+      tasaAplicada = tasaTx;
+
+      // Si falta algún agregado (primer ticket del día o migración), sembrarlo
+      // desde los tickets reales de ese sorteo/fecha para no arrancar en cero.
+      let seededByNumber: SoldByNumber = {};
+      const seededTotal = { totalCs: 0, porVendedor: {} as Record<string, number> };
+      const needsSeed = !totalSnap.exists || numberSnaps.some((snap) => !snap.exists);
+      if (needsSeed) {
+        const ticketDocsById = new Map<string, any>();
+        const byFechaVenta = await transaction.get(
+          firestoreDb.collection("tickets").where("fecha_venta", "==", aggregateDate)
+        );
+        byFechaVenta.forEach((docSnap) => {
+          ticketDocsById.set(docSnap.id, { id: docSnap.id, ...docSnap.data() });
+        });
+        const dayStart = `${aggregateDate}T00:00:00`;
+        const dayEnd = `${aggregateDate}T23:59:59.999`;
+        const byTimestamp = await transaction.get(
+          firestoreDb.collection("tickets")
+            .where("timestamp_servidor", ">=", dayStart)
+            .where("timestamp_servidor", "<=", dayEnd)
+        );
+        byTimestamp.forEach((docSnap) => {
+          if (!ticketDocsById.has(docSnap.id)) {
+            ticketDocsById.set(docSnap.id, { id: docSnap.id, ...docSnap.data() });
+          }
+        });
+
+        for (const rawTicket of ticketDocsById.values()) {
+          if (isTicketCancelled(rawTicket)) continue;
+          if (getTicketCycleDate(rawTicket) !== aggregateDate) continue;
+          if (!ticketMatchesAggregateSorteo(rawTicket, aggregateSorteoId, aggregateJuego, aggregateSorteoName)) continue;
+          const plays = getTicketPlaysCs(rawTicket, aggregateJuego, tasaTx);
+          if (plays.length === 0) continue;
+
+          const sellerId = String(rawTicket.id_vendedor ?? "");
+          const perNumber: SoldByNumber = {};
+          addTicketToSoldByNumber(perNumber, rawTicket, aggregateJuego, tasaTx);
+          for (const [numero, agg] of Object.entries(perNumber)) {
+            const target = seededByNumber[numero] || { totalCs: 0, porVendedor: {} };
+            target.totalCs += Number(agg.totalCs) || 0;
+            if (agg.porVendedor) {
+              target.porVendedor = target.porVendedor || {};
+              for (const [aggSeller, amount] of Object.entries(agg.porVendedor)) {
+                target.porVendedor[aggSeller] = (Number(target.porVendedor[aggSeller]) || 0) + (Number(amount) || 0);
+              }
+            }
+            seededByNumber[numero] = target;
+          }
+          for (const play of plays) {
+            seededTotal.totalCs += play.amountCs;
+            if (sellerId) {
+              seededTotal.porVendedor[sellerId] = (Number(seededTotal.porVendedor[sellerId]) || 0) + play.amountCs;
+            }
+          }
+        }
+      }
+
+      const soldByNumber: SoldByNumber = {};
+      const aggregatesToUse = new Map<string, { totalCs: number; porVendedor?: Record<string, number> }>();
+      numberKeys.forEach((numero, index) => {
+        const snap = numberSnaps[index];
+        const aggregate = snap.exists
+          ? normalizeAggregateConsumption(snap.data())
+          : (seededByNumber[numero] || { totalCs: 0, porVendedor: {} });
+        soldByNumber[numero] = aggregate;
+        aggregatesToUse.set(numero, aggregate);
+      });
+      const totalAggregate = totalSnap.exists
+        ? normalizeAggregateConsumption(totalSnap.data())
+        : seededTotal;
+
+      // Validación de techos DENTRO de la transacción: lectura + validación +
+      // escritura son atómicas, por lo que dos ventas concurrentes no pueden
+      // superar el mismo techo.
+      const limitEvaluation = evaluateLimits({
+        juego: aggregateJuego,
+        sorteo: aggregateSorteoName,
+        idSorteo: aggregateSorteoId,
+        horaSorteo: (selectedSorteo as any)?.hora_sorteo,
+        pais: inferPaisFromSorteo(selectedSorteo),
+        vendedorId: String(id_vendedor),
+        moneda,
+        tasaCambio: tasaTx,
+        jugadas: jugadasBody.map((j: any) => ({ numero: j.numero, monto: Number(j.monto) || 0 })),
+        limits: limitsTx,
+        soldByNumber,
+        totalSoldCs: totalAggregate.totalCs,
+        totalSoldBySeller: totalAggregate.porVendedor
+      });
+
+      if (limitEvaluation?.isExceeded) {
+        const scopeLabel = limitEvaluation.scope === "GLOBAL" ? "GLOBAL" : "INDIVIDUAL (Vendedor)";
+        const availableCs = Math.max(0, limitEvaluation.disponibleCs);
+        const availableMsg = moneda === "C$"
+          ? `C$ ${availableCs.toFixed(2)}`
+          : `$ ${(availableCs / tasaTx).toFixed(2)}`;
+        const limitError: any = new Error(
+          `VENTA RECHAZADA (LÍMITE ${scopeLabel}): El número "${limitEvaluation.numero}" en "${aggregateJuego}" para el sorteo "${aggregateSorteoName}" tiene un techo de venta asignado de C$ ${limitEvaluation.limitMontoCs.toFixed(2)}. Vendido en este sorteo (hoy): C$ ${limitEvaluation.totalPrevSalesCs.toFixed(2)}. Cupo restante: ${availableMsg}.`
+        );
+        limitError.statusCode = 400;
+        throw limitError;
+      }
+
       const currentCounter = configData.contador_global_tickets || 0;
       const newCounter = currentCounter + 1;
       numero_ticket = String(newCounter).padStart(6, "0");
@@ -2929,8 +3176,36 @@ app.post("/api/ventas", checkAuth(), async (req, res) => {
       ticketDocId = numero_ticket;
       const ticketRef = firestoreDb.collection("tickets").doc(ticketDocId);
 
-      // Atomically increment the counter
+      const sellerId = String(id_vendedor);
+      const nextTotalBySeller = { ...totalAggregate.porVendedor };
+      nextTotalBySeller[sellerId] = (Number(nextTotalBySeller[sellerId]) || 0) + requestedTotalCs;
+
+      // Escrituras: contador + agregados (mismo batch atómico que el ticket).
       transaction.update(configRef, { contador_global_tickets: newCounter });
+      transaction.set(totalRef, {
+        id_sorteo: aggregateSorteoId,
+        fecha: aggregateDate,
+        numero: TOTAL_CONSUMPTION_KEY,
+        juego: aggregateJuego,
+        total_cs: totalAggregate.totalCs + requestedTotalCs,
+        por_vendedor: nextTotalBySeller,
+        actualizado_en: serverTimeStr
+      });
+      numberKeys.forEach((numero, index) => {
+        const base = aggregatesToUse.get(numero)!;
+        const addCs = requestedByNumberCs.get(numero) || 0;
+        const nextBySeller = { ...base.porVendedor };
+        nextBySeller[sellerId] = (Number(nextBySeller[sellerId]) || 0) + addCs;
+        transaction.set(numberRefs[index], {
+          id_sorteo: aggregateSorteoId,
+          fecha: aggregateDate,
+          numero,
+          juego: aggregateJuego,
+          total_cs: base.totalCs + addCs,
+          por_vendedor: nextBySeller,
+          actualizado_en: serverTimeStr
+        });
+      });
 
       const signature = generateDigitalSignature(numero_ticket, serverTimeStr, juego, normalizedNumeroJugado, monto_pago, moneda);
 
@@ -2952,6 +3227,7 @@ app.post("/api/ventas", checkAuth(), async (req, res) => {
         fecha_emision: serverTimeStr,
         // fecha_venta: SIEMPRE la fecha real del servidor. Nunca la fecha del sorteo apostado (juego Fechas).
         fecha_venta: fecha_venta_servidor,
+        tasa_cambio_aplicada: tasaAplicada,
         id_juego: juego,
         id_sorteo: selectedSorteo?.id || id_sorteo || sorteo,
         juego_sorteo: `${juego} ${sorteo}`,
@@ -2982,6 +3258,10 @@ app.post("/api/ventas", checkAuth(), async (req, res) => {
     db.configuracion.contador_global_tickets = parseInt(numero_ticket, 10);
     console.log(`[Ventas] Ticket ${numero_ticket} (doc ${ticketDocId}) creado en Firestore con transaction.create()`);
   } catch (txErr: any) {
+    if (txErr?.statusCode === 400) {
+      console.warn("[Ventas] Venta rechazada por techo (transacción):", txErr.message);
+      return res.status(400).json({ error: txErr.message });
+    }
     console.error("[Ventas] FALLO transacción Firestore — ticket NO creado:", txErr.message);
     return res.status(500).json({
       error: `No se pudo generar el ticket. Error de transacción: ${txErr.message}. Intente nuevamente.`,
@@ -3044,10 +3324,11 @@ app.post("/api/ventas", checkAuth(), async (req, res) => {
 });
 
 // Anulación de Tickets (Basado en Hora de Cierre o Admin)
-app.post("/api/ventas/:id/anular", async (req, res) => {
+app.post("/api/ventas/:id/anular", checkAuth(), async (req, res) => {
   const { id } = req.params;
-  const { userRole, rol } = req.body || {};
-  const effectiveRole = userRole || rol || "vendedor";
+  // El rol efectivo SIEMPRE proviene de la sesión autenticada, nunca del body.
+  const sessionUser = (req as any).user;
+  const effectiveRole = String(sessionUser?.rol || "").toLowerCase();
 
   console.log(`[Anulación] Petición recibida para ticket "${id}" con rol "${effectiveRole}"`);
 
@@ -3080,7 +3361,13 @@ app.post("/api/ventas/:id/anular", async (req, res) => {
     return res.status(404).json({ error: `Ticket "${id}" no encontrado en el sistema.` });
   }
 
-  if (sale.anulado || sale.estado === "anulado") {
+  // Un vendedor solo puede anular sus propios tickets; admin/supervisor pueden anular cualquiera.
+  const canManageOthers = ["administrador", "admin", "supervisor"].includes(effectiveRole);
+  if (!canManageOthers && String(sale.id_vendedor || "") !== String(sessionUser?.id || "")) {
+    return res.status(403).json({ error: "No está autorizado para anular tickets de otro vendedor." });
+  }
+
+  if (isTicketCancelled(sale)) {
     return res.status(400).json({ error: "Este ticket ya se encuentra anulado." });
   }
 
@@ -3110,28 +3397,26 @@ app.post("/api/ventas/:id/anular", async (req, res) => {
     }
   }
 
-  // Marcar estado como anulado
-  sale.anulado = true;
-  sale.estado = "anulado";
-
-  // Escritura directa atómica en la colección 'tickets' de Firestore
-  if (initFirebaseAdmin()) {
-    try {
-      const firestoreDb = getFirestoreInstance();
-      const targetDocId = sale.id || id;
-      await firestoreDb.collection("tickets").doc(targetDocId).update({
-        anulado: true,
-        estado: "anulado",
-        timestamp_anulacion: getNicaraguaISOString()
-      });
-      console.log(`[Anulación] Firestore actualizado exitosamente para el doc "${targetDocId}"`);
-    } catch (fireErr: any) {
-      console.error("[Anulación] Error escribiendo anulación en Firestore:", fireErr.message);
+  // Anular ticket y liberar techos en una sola transaccion atomica.
+  if (!initFirebaseAdmin()) {
+    return res.status(503).json({ error: "Firestore no disponible para anular el ticket." });
+  }
+  try {
+    const firestoreDb = getFirestoreInstance();
+    const targetDocId = sale.id || id;
+    const nowIso = getNicaraguaISOString();
+    await cancelTicketAtomic(firestoreDb, targetDocId, nowIso);
+    sale.anulado = true;
+    sale.estado = "anulado";
+    sale.timestamp_anulacion = nowIso;
+  } catch (fireErr: any) {
+    if (fireErr?.statusCode) {
+      return res.status(fireErr.statusCode).json({ error: fireErr.message });
     }
+    console.error("[Anulacion] Error anulando ticket en Firestore:", fireErr.message);
+    return res.status(500).json({ error: `No se pudo anular el ticket: ${fireErr.message}` });
   }
 
-  // El ticket ya fue actualizado atómicamente en Firestore. No se hace
-  // guardado masivo para evitar reescribir configuración/usuarios/cierres.
   return res.status(200).json({
     success: true,
     message: "Ticket anulado con éxito.",
@@ -3140,6 +3425,118 @@ app.post("/api/ventas/:id/anular", async (req, res) => {
 });
 
 // Validación y Pago de Tickets con QR
+// Registro de pago manual desde la interfaz del vendedor (reemplaza updateDoc directo).
+app.post("/api/ventas/:id/registrar-pago", checkAuth(), async (req, res) => {
+  const { id } = req.params;
+  const { monto_premio } = req.body || {};
+  const sessionUser = (req as any).user;
+  const role = String(sessionUser?.rol || "").toLowerCase();
+  const canManageOthers = ["administrador", "admin", "supervisor"].includes(role);
+
+  if (!initFirebaseAdmin()) {
+    return res.status(503).json({ error: "Firestore no disponible para registrar el pago." });
+  }
+
+  try {
+    const firestoreDb = getFirestoreInstance();
+    const found = await findTicketRefByAnyId(firestoreDb, id);
+    if (!found) {
+      return res.status(404).json({ error: "Ticket no encontrado." });
+    }
+
+    const nowIso = getNicaraguaISOString();
+    const fechaPago = getLocalDateString();
+    const montoPremioNum = Number(monto_premio);
+    const hasMontoPremio = monto_premio != null && Number.isFinite(montoPremioNum) && montoPremioNum > 0;
+
+    const updatedTicket = await firestoreDb.runTransaction(async (transaction: any) => {
+      const ticketSnap = await transaction.get(found.ref);
+      if (!ticketSnap.exists) {
+        const err: any = new Error("Ticket no encontrado.");
+        err.statusCode = 404;
+        throw err;
+      }
+      const ticket = ticketSnap.data();
+      if (!canManageOthers && String(ticket.id_vendedor || "") !== String(sessionUser?.id || "")) {
+        const err: any = new Error("No está autorizado para registrar pagos de tickets de otro vendedor.");
+        err.statusCode = 403;
+        throw err;
+      }
+      if (isTicketCancelled(ticket)) {
+        const err: any = new Error("Este ticket está anulado y no puede pagarse.");
+        err.statusCode = 400;
+        throw err;
+      }
+      const estadoActual = String(ticket.estado || "").toLowerCase();
+      if (estadoActual === "pagado" || estadoActual === "cobrado") {
+        const err: any = new Error("Este ticket ya fue pagado.");
+        err.statusCode = 400;
+        throw err;
+      }
+
+      const updates: Record<string, any> = {
+        estado: "pagado",
+        fecha_pago: fechaPago,
+        timestamp_pago: nowIso,
+        ...(hasMontoPremio ? { monto_premio: montoPremioNum } : {})
+      };
+      transaction.update(found.ref, updates);
+      return { ...ticket, ...updates };
+    });
+
+    return res.status(200).json({ success: true, ticket: updatedTicket });
+  } catch (err: any) {
+    if (err?.statusCode) return res.status(err.statusCode).json({ error: err.message });
+    console.error("[Pago vendedor] Error registrando pago:", err?.message);
+    return res.status(500).json({ error: "No se pudo registrar el pago del ticket." });
+  }
+});
+
+// Edicion de fechas de ticket (solo admin) con ajuste atomico de agregados.
+app.post("/api/tickets/:id/fechas", requireAdmin, async (req, res) => {
+  const { id } = req.params;
+  const { fecha_emision, fecha_venta } = req.body || {};
+  const updates: Record<string, string> = {};
+
+  if (fecha_emision !== undefined && fecha_emision !== null && fecha_emision !== "") {
+    const emision = String(fecha_emision).trim();
+    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?/.test(emision) || Number.isNaN(Date.parse(emision))) {
+      return res.status(400).json({ error: "fecha_emision no tiene un formato válido." });
+    }
+    updates.fecha_emision = emision;
+    updates.timestamp_servidor = emision;
+    updates.timestamp = emision;
+    updates.created_at = emision;
+  }
+  if (fecha_venta !== undefined && fecha_venta !== null && fecha_venta !== "") {
+    const venta = String(fecha_venta).trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(venta) || Number.isNaN(Date.parse(`${venta}T12:00:00`))) {
+      return res.status(400).json({ error: "fecha_venta no tiene un formato válido (YYYY-MM-DD)." });
+    }
+    updates.fecha_venta = venta;
+  }
+  if (Object.keys(updates).length === 0) {
+    return res.status(400).json({ error: "Debe indicar al menos una fecha para actualizar." });
+  }
+  if (!initFirebaseAdmin()) {
+    return res.status(503).json({ error: "Firestore no disponible para editar el ticket." });
+  }
+
+  try {
+    const firestoreDb = getFirestoreInstance();
+    const found = await findTicketRefByAnyId(firestoreDb, id);
+    if (!found) {
+      return res.status(404).json({ error: "Ticket no encontrado." });
+    }
+    const updatedTicket = await editTicketDatesAtomic(firestoreDb, found.id, updates, getNicaraguaISOString());
+    return res.status(200).json({ success: true, ticket: updatedTicket, updates });
+  } catch (err: any) {
+    if (err?.statusCode) return res.status(err.statusCode).json({ error: err.message });
+    console.error("[Ticket fechas] Error actualizando ticket:", err?.message);
+    return res.status(500).json({ error: "No se pudieron guardar los cambios del ticket." });
+  }
+});
+
 app.post("/api/ventas/:id/pagar", requireAdmin, async (req, res) => {
   const { id } = req.params;
 

@@ -52,6 +52,55 @@ export function toDateStr(value: unknown): string {
   return localDateStr(toDateSafe(value));
 }
 
+const NICARAGUA_DATE_FMT = new Intl.DateTimeFormat("sv-SE", {
+  timeZone: "America/Managua",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+
+/**
+ * Normaliza cualquier fecha/hora a YYYY-MM-DD en America/Managua (UTC-6).
+ * - "YYYY-MM-DD" plano se devuelve tal cual (sin reinterpretarlo como UTC).
+ * - "DD/MM/YYYY" se convierte directo.
+ * - ISO con hora u offset (incluido legacy "Z") se convierte a hora Nicaragua,
+ *   evitando el desfase de día entre las 18:00 y 24:00 locales.
+ */
+export function toNicaraguaDateStr(value: unknown): string {
+  if (value === null || value === undefined || value === "") return "";
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+    const dmy = trimmed.match(/^(\d{2})\/(\d{2})\/(\d{4})/);
+    if (dmy) return `${dmy[3]}-${dmy[2]}-${dmy[1]}`;
+    const ymdPrefix = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (ymdPrefix && !/[T ]\d{2}:\d{2}/.test(trimmed)) {
+      return `${ymdPrefix[1]}-${ymdPrefix[2]}-${ymdPrefix[3]}`;
+    }
+    const parsed = new Date(trimmed);
+    if (!isNaN(parsed.getTime())) return NICARAGUA_DATE_FMT.format(parsed);
+    if (ymdPrefix) return `${ymdPrefix[1]}-${ymdPrefix[2]}-${ymdPrefix[3]}`;
+    return "";
+  }
+  if (value instanceof Date) {
+    return isNaN(value.getTime()) ? "" : NICARAGUA_DATE_FMT.format(value);
+  }
+  if (typeof value === "object" && value !== null) {
+    if (typeof (value as any).toDate === "function") {
+      try {
+        const d = (value as any).toDate();
+        if (d instanceof Date && !isNaN(d.getTime())) return NICARAGUA_DATE_FMT.format(d);
+      } catch { /* ignore */ }
+    }
+    if ("seconds" in (value as any)) {
+      const ts = value as { seconds: number; nanoseconds?: number };
+      const d = new Date(ts.seconds * 1000 + (ts.nanoseconds || 0) / 1e6);
+      return isNaN(d.getTime()) ? "" : NICARAGUA_DATE_FMT.format(d);
+    }
+  }
+  return "";
+}
+
 /** Extract ISO string from any date-like value safely. */
 export function toISOString(value: unknown): string {
   return toDateSafe(value).toISOString();
