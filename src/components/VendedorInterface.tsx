@@ -48,6 +48,8 @@ import { toDateSafe, toDateStr, getTicketDate, getTicketAmount, getLocalTodayStr
 import { calculatePrizeMultiplier, getTicketTheoreticalPrize, findResultadoForTicket, isMatchingWinner } from "../lib/prize-utils";
 import { isJuega4, getMaxDigitsForGame, normalizeNumeroForGame } from "../lib/game-utils";
 import {
+  DEFAULT_GAME_LIMITS_CS,
+  getDefaultGameLimitCs,
   evaluateLimits,
   addTicketToSoldByNumber,
   getTicketCycleDate,
@@ -1275,9 +1277,11 @@ export default function VendedorInterface({
   // Chequeo de techos en tiempo real con el motor compartido (pre-check UI).
   // El backend valida de forma atómica contra los agregados de Firestore.
   function getRealTimeLimitCheck() {
-    const limits = config?.limites_numeros || [];
-    if (limits.length === 0) return null;
     if (!selectedJuego || !selectedSorteo) return null;
+    const limits = config?.limites_numeros || [];
+    // [APLICACION_TECHO_QUEMADO] Mantener activo el pre-check UI aunque `limites_numeros` esté vacío si el juego tiene techo quemado
+    const hasDefaultCap = getDefaultGameLimitCs(selectedJuego, DEFAULT_GAME_LIMITS_CS) !== null;
+    if (limits.length === 0 && !hasDefaultCap) return null;
 
     const activeSorteoObj =
       config?.sorteos?.find((s: any) => s.nombre === selectedSorteo && s.juego === selectedJuego) ||
@@ -1288,6 +1292,7 @@ export default function VendedorInterface({
 
     const soldByNumber: SoldByNumber = {};
     for (const v of sales) {
+      // [APLICACION_TECHO_QUEMADO] Excluir anulados/cancelados y reiniciar acumulado por sorteo (id_sorteo) y día actual
       if (!v || isTicketCancelled(v)) continue;
       if (getTicketCycleDate(v) !== todayStr) continue;
       const ticketSorteoId = String((v as any).id_sorteo || "").trim();
@@ -1313,6 +1318,7 @@ export default function VendedorInterface({
     }
     if (plays.length === 0) return null;
 
+    // [APLICACION_TECHO_QUEMADO] Pre-check UI aplicando `DEFAULT_GAME_LIMITS_CS` + reglas `limites_numeros`
     const evaluation = evaluateLimits({
       juego: selectedJuego,
       sorteo: selectedSorteo,
@@ -1324,7 +1330,8 @@ export default function VendedorInterface({
       tasaCambio: tasa,
       jugadas: plays,
       limits,
-      soldByNumber
+      soldByNumber,
+      defaultGameLimitsCs: DEFAULT_GAME_LIMITS_CS
     });
     if (!evaluation) return null;
 

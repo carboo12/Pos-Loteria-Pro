@@ -41,7 +41,7 @@ import {
 import { Usuario, Configuracion, Venta, CierreCaja, Sorteo } from "../types";
 import { toDateStr, getTicketDate, getLocalTodayStr, getNicaraguaISOString, parseISOTimeParts, getNicaraguaNow, getTicketEmissionISOString } from "../lib/date-utils";
 import { isJuega4, canonicalGameName, normalizeNumeroForGame } from "../lib/game-utils";
-import { resolveLimitAmount } from "../lib/limit-engine";
+import { DEFAULT_GAME_LIMITS_CS, resolveLimitAmount } from "../lib/limit-engine";
 
 import { useFacturacion } from "../hooks/useFacturacion";
 import { getVendedorReporteAcumulado } from "../lib/finance-engine";
@@ -3730,8 +3730,28 @@ export default function AdminInterface({
               <div className="lg:col-span-7 bg-white p-6 rounded-2xl border border-gray-300 shadow-xs">
                 <span className="font-display font-black text-sm text-gray-900 uppercase tracking-wider block border-b border-gray-100 pb-2 mb-4">Techos de Venta de Números Activos</span>
 
+                {/* Referencia visual de DEFAULT_GAME_LIMITS_CS quemados en código */}
+                <div className="mb-4 p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs">
+                  <div className="font-display font-black text-[10px] text-slate-700 uppercase tracking-wider mb-1.5">
+                    Techos por defecto activos (por vendedor, número y sorteo)
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {Object.entries(DEFAULT_GAME_LIMITS_CS).map(([gameName, capCs]) => (
+                      <span
+                        key={gameName}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white border border-slate-200 font-mono text-[11px] text-slate-800"
+                      >
+                        <strong>{gameName}:</strong> C$ {capCs}
+                      </span>
+                    ))}
+                  </div>
+                  <p className="text-[10px] text-slate-500 mt-1.5">
+                    Una regla INDIVIDUAL sobre un número específico sobrescribe su techo por defecto; las reglas GLOBALES aplican el tope más restrictivo.
+                  </p>
+                </div>
+
                 {limitsList.length === 0 ? (
-                  <div className="p-8 text-center text-xs text-gray-400 font-medium">No se registran techos de venta de números programados. El sistema permitirá ventas ilimitadas.</div>
+                  <div className="p-8 text-center text-xs text-gray-400 font-medium">No se registran reglas personalizadas en Firestore. Rigen automáticamente los techos por defecto por vendedor, número y sorteo.</div>
                 ) : (
                   <div className="overflow-x-auto">
                     <table className="w-full text-left border-collapse text-xs font-sans">

@@ -53,15 +53,45 @@ export function getMaxDigitsForGame(juego?: string): number {
   return 2;
 }
 
+const FECHAS_MONTHS_CANONICAL: Record<string, string> = {
+  ene: "Enero", enero: "Enero",
+  feb: "Febrero", febrero: "Febrero",
+  mar: "Marzo", marzo: "Marzo",
+  abr: "Abril", abril: "Abril",
+  may: "Mayo", mayo: "Mayo",
+  jun: "Junio", junio: "Junio",
+  jul: "Julio", julio: "Julio",
+  ago: "Agosto", agosto: "Agosto",
+  sep: "Septiembre", sept: "Septiembre", septiembre: "Septiembre",
+  oct: "Octubre", octubre: "Octubre",
+  nov: "Noviembre", noviembre: "Noviembre",
+  dic: "Diciembre", diciembre: "Diciembre",
+};
+
 /**
  * Normaliza un número para compararlo/almacenarlo según el juego.
  * Usa la misma longitud que valida la entrada del POS (2/3/4/12 dígitos).
- * Los valores no numéricos (fechas, "TODOS", etc.) se conservan tal cual.
+ * Los valores no numéricos (fechas, "TODOS", etc.) se conservan o canonizan.
  */
 export function normalizeNumeroForGame(numero: string | number, juego?: string): string {
   const raw = String(numero ?? "").trim();
   if (!raw) return raw;
+  // [APLICACION_TECHO_QUEMADO] Normalización de ceros a la izquierda en Fechas ("5-enero" / "5 Ene" -> "05-Enero")
+  if (cleanGameName(juego) === "FECHAS") {
+    const fechaMatch = raw.match(/^(\d{1,2})\s*[-/\s]\s*([A-Za-zÁÉÍÓÚáéíóúñÑ]+)$/);
+    if (fechaMatch) {
+      const dayNum = parseInt(fechaMatch[1], 10);
+      const dayPadded = dayNum >= 1 && dayNum <= 31
+        ? String(dayNum).padStart(2, "0")
+        : fechaMatch[1].padStart(2, "0");
+      const monthRaw = fechaMatch[2].trim();
+      const monthCanon = FECHAS_MONTHS_CANONICAL[monthRaw.toLowerCase()]
+        || (monthRaw.charAt(0).toUpperCase() + monthRaw.slice(1).toLowerCase());
+      return `${dayPadded}-${monthCanon}`;
+    }
+  }
   if (!/^\d+$/.test(raw)) return raw;
+  // [APLICACION_TECHO_QUEMADO] Normalización de ceros a la izquierda según dígitos del juego (2/3/4/12 dígitos)
   return raw.padStart(getMaxDigitsForGame(juego), "0");
 }
 

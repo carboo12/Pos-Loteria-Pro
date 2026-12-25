@@ -4,6 +4,83 @@ import { toNicaraguaDateStr } from "./date-utils";
 export const DEFAULT_TASA_CAMBIO = 36.5;
 export const TOTAL_CONSUMPTION_KEY = "__TOTAL__";
 
+// [TECHOS_QUEMADOS_INICIO]
+/**
+ * Techos de venta por defecto quemados en código (expresados en Córdobas C$).
+ *
+ * Alcance y ciclo de reinicio de cada juego:
+ * - "Juega 4"   : 10 C$  — INDIVIDUAL por vendedor y por número de 4 dígitos (0000-9999).
+ *                          Se reinicia automáticamente en cada sorteo/ciclo (id_sorteo + fecha).
+ * - "Premia2"   : 10 C$  — INDIVIDUAL por vendedor y por número de 4 dígitos (0000-9999).
+ *                          Se reinicia automáticamente en cada sorteo/ciclo (id_sorteo + fecha).
+ * - "Jugá 3"    : 30 C$  — INDIVIDUAL por vendedor y POR NÚMERO individual de 3 dígitos (000-999),
+ *                          NO agregado total del boleto ni bolsa total del sorteo: cada número
+ *                          tiene su propio cupo de 30 C$ por vendedor en ese id_sorteo + fecha.
+ * - "3 Monazos" : 25 C$  — INDIVIDUAL por vendedor y por número de 3 dígitos (000-999).
+ *                          Se reinicia automáticamente en cada sorteo/ciclo (id_sorteo + fecha).
+ * - "Fechas"    : 100 C$ — ALCANCE POR NÚMERO/FECHA JUGADA (combinación día-mes normalizada,
+ *                          ej. "05-Enero", "16-Julio") E INDIVIDUAL POR VENDEDOR (no bolsa global
+ *                          entre todas las fechas ni entre vendedores). Reinicia por id_sorteo + fecha.
+ *
+ * PRECEDENCIA FRENTE A `limites_numeros` DE FIRESTORE ("CONFIGURAR TECHO O LÍMITE" en panel Admin):
+ * 1. SOBRESCRITURA EXPLÍCITA INDIVIDUAL POR NÚMERO: si el admin configura en Firestore una regla
+ *    INDIVIDUAL para ese vendedor (`id_vendedor === vendedorId`) sobre ese número específico, la regla
+ *    del admin SOBRESCRIBE al techo quemado para ese par (vendedor, número), permitiendo subirlo o bajarlo.
+ * 2. COEXISTENCIA RESTRICTIVA (MÍNIMO CUPO RESTANTE): si el admin configura reglas GLOBALES de banca
+ *    (`id_vendedor: "TODOS"`) o reglas generales de bolsa (`numero: "TODOS"`), ambas se evalúan junto
+ *    al techo quemado y gana la restricción más estricta (`Math.min` del cupo disponible en C$).
+ * 3. FALLBACK AUTOMÁTICO: si `limites_numeros` está vacío o no tiene sobrescritura individual para ese
+ *    número, siempre se aplica `DEFAULT_GAME_LIMITS_CS` dentro de `runTransaction` y en el pre-check UI.
+ */
+export const DEFAULT_GAME_LIMITS_CS = {
+  "Juega 4": 10,
+  "Premia2": 10,
+  "Jugá 3": 30,
+  "3 Monazos": 25,
+  "Fechas": 100,
+} as const;
+
+export type DefaultLimitedGameName = keyof typeof DEFAULT_GAME_LIMITS_CS;
+
+export function resolveDefaultLimitedGame(juego?: string): DefaultLimitedGameName | null {
+  const clean = String(juego ?? "")
+    .replace(/\s*\([^)]*\)/g, "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toUpperCase();
+
+  if (!clean) return null;
+  if (clean === "JUEGA 4" || clean === "JUEGA4" || clean.startsWith("JUEGA 4 ") || clean.startsWith("JUEGA4 ")) {
+    return "Juega 4";
+  }
+  if (clean === "PREMIA2" || clean === "PREMIA 2" || clean.startsWith("PREMIA2 ") || clean.startsWith("PREMIA 2 ")) {
+    return "Premia2";
+  }
+  if (clean === "JUGA 3" || clean === "JUGA3" || clean.startsWith("JUGA 3 ") || clean.startsWith("JUGA3 ")) {
+    return "Jugá 3";
+  }
+  if (clean === "3 MONAZOS" || clean === "3 MONAZO" || clean === "TRES MONAZOS" || clean.startsWith("3 MONAZOS ")) {
+    return "3 Monazos";
+  }
+  if (clean === "FECHAS" || clean === "FECHA" || clean.startsWith("FECHAS ")) {
+    return "Fechas";
+  }
+  return null;
+}
+
+export function getDefaultGameLimitCs(
+  juego?: string,
+  limitsMap: Readonly<Record<string, number>> = DEFAULT_GAME_LIMITS_CS
+): number | null {
+  const canonical = resolveDefaultLimitedGame(juego);
+  if (!canonical) return null;
+  const amount = Number(limitsMap[canonical]);
+  return Number.isFinite(amount) && amount > 0 ? amount : null;
+}
+// [TECHOS_QUEMADOS_FIN]
+
 export interface LimitRule {
   id?: string;
   juego?: string;
@@ -19,6 +96,7 @@ export interface LimitRule {
   max_monto?: number;
   montoMaximo?: number;
   techo_dinero?: number;
+  es_techo_quemado?: boolean;
 }
 
 export interface SellPlay {
@@ -47,6 +125,7 @@ export interface EvaluateLimitsInput {
   soldByNumber: SoldByNumber;
   totalSoldCs?: number;
   totalSoldBySeller?: Record<string, number>;
+  defaultGameLimitsCs?: Readonly<Record<string, number>>;
 }
 
 export interface LimitEvaluation {
@@ -128,6 +207,7 @@ function to24HourToken(raw: unknown): string {
 }
 
 function matchSorteo(rule: LimitRule, input: EvaluateLimitsInput): boolean {
+  // [APLICACION_TECHO_QUEMADO] Reinicio/aislamiento por sorteo usando id_sorteo exacto (o nombre de sorteo)
   if (rule.id_sorteo && input.idSorteo) {
     return String(rule.id_sorteo) === String(input.idSorteo);
   }
@@ -143,8 +223,14 @@ function matchSorteo(rule: LimitRule, input: EvaluateLimitsInput): boolean {
 function matchCommonRule(rule: LimitRule, input: EvaluateLimitsInput): boolean {
   const juego = String(input.juego ?? "");
   const limitJuego = String(rule.juego ?? "").trim();
-  if (limitJuego && limitJuego.toUpperCase() !== "TODOS" && limitJuego.toLowerCase() !== juego.trim().toLowerCase()) {
-    return false;
+  if (limitJuego && limitJuego.toUpperCase() !== "TODOS") {
+    const sameDirect = limitJuego.toLowerCase() === juego.trim().toLowerCase();
+    const canonicalRuleGame = resolveDefaultLimitedGame(limitJuego);
+    const canonicalInputGame = resolveDefaultLimitedGame(juego);
+    const sameCanonical = Boolean(canonicalRuleGame && canonicalRuleGame === canonicalInputGame);
+    if (!sameDirect && !sameCanonical) {
+      return false;
+    }
   }
 
   const limitSeller = getRuleSellerId(rule);
@@ -170,12 +256,13 @@ function matchCommonRule(rule: LimitRule, input: EvaluateLimitsInput): boolean {
 
 export function evaluateLimits(input: EvaluateLimitsInput): LimitEvaluation | null {
   const juego = String(input.juego ?? "");
+  // [APLICACION_TECHO_QUEMADO] Normalización de ceros a la izquierda en cada jugada entrante antes de agrupar montos
   const plays = (input.jugadas || [])
     .map((play) => ({
       numero: normalizeNumeroForGame(play.numero, juego),
       amountCs: convertToCs(play.monto, input.moneda, input.tasaCambio),
     }))
-    .filter((play) => Number.isFinite(play.amountCs));
+    .filter((play) => Boolean(play.numero) && Number.isFinite(play.amountCs));
 
   if (plays.length === 0) return null;
 
@@ -186,6 +273,7 @@ export function evaluateLimits(input: EvaluateLimitsInput): LimitEvaluation | nu
   const distinctNumbers = Array.from(amountByNumber.keys());
   const totalRequestedCs = plays.reduce((sum, play) => sum + play.amountCs, 0);
 
+  // [APLICACION_TECHO_QUEMADO] `soldByNumber` contiene únicamente el acumulado vigente del sorteo (id_sorteo) y ciclo actual
   const soldByNumber = input.soldByNumber || {};
   const totalPrevCs = typeof input.totalSoldCs === "number" && Number.isFinite(input.totalSoldCs)
     ? input.totalSoldCs
@@ -226,6 +314,10 @@ export function evaluateLimits(input: EvaluateLimitsInput): LimitEvaluation | nu
     }
   };
 
+  // Conjunto de números donde el admin definió una regla INDIVIDUAL específica
+  // en `limites_numeros` (sobrescribe al techo quemado para ese vendedor y número).
+  const sellerOverriddenNumbers = new Set<string>();
+
   for (const rule of input.limits || []) {
     if (!matchCommonRule(rule, input)) continue;
     const ruleNumeroRaw = getRuleNumero(rule);
@@ -237,8 +329,12 @@ export function evaluateLimits(input: EvaluateLimitsInput): LimitEvaluation | nu
       continue;
     }
 
+    // [APLICACION_TECHO_QUEMADO] Normalización de ceros a la izquierda al comparar número de regla Firestore vs jugada
     const ruleNumero = normalizeNumeroForGame(ruleNumeroRaw, juego);
     if (!distinctNumbers.includes(ruleNumero)) continue;
+    if (sellerScoped && resolveLimitAmount(rule) > 0) {
+      sellerOverriddenNumbers.add(ruleNumero);
+    }
     const agg = soldByNumber[ruleNumero];
     const prev = sellerScoped
       ? Number(agg?.porVendedor?.[vendedorId]) || 0
@@ -246,10 +342,39 @@ export function evaluateLimits(input: EvaluateLimitsInput): LimitEvaluation | nu
     consider(rule, ruleNumero, prev, amountByNumber.get(ruleNumero) || 0);
   }
 
+  // [APLICACION_TECHO_QUEMADO] Aplicación del tope quemado por defecto (por vendedor, número normalizado y sorteo).
+  // Precedencia: se evalúa para cada número jugado salvo sobrescritura INDIVIDUAL explícita en `limites_numeros`;
+  // frente a reglas GLOBALES o `numero: "TODOS"` del admin, `consider(...)` conserva el mínimo cupo restante.
+  const defaultLimitCs = getDefaultGameLimitCs(juego, input.defaultGameLimitsCs ?? DEFAULT_GAME_LIMITS_CS);
+  if (defaultLimitCs !== null) {
+    const canonicalGame = resolveDefaultLimitedGame(juego) || juego;
+    const effectiveSellerScopeId = vendedorId || "__VENDEDOR_SESION__";
+    for (const playNumero of distinctNumbers) {
+      if (sellerOverriddenNumbers.has(playNumero)) continue;
+      const agg = soldByNumber[playNumero];
+      const prevSellerCs = vendedorId
+        ? Number(agg?.porVendedor?.[vendedorId]) || 0
+        : Number(agg?.totalCs) || 0;
+      const requestedPlayCs = amountByNumber.get(playNumero) || 0;
+      const hardcodedRule: LimitRule = {
+        id: `hardcoded_${canonicalGame}_${playNumero}`,
+        juego: canonicalGame,
+        numero: playNumero,
+        id_sorteo: input.idSorteo || undefined,
+        sorteo: input.sorteo || "TODOS",
+        id_vendedor: effectiveSellerScopeId,
+        max_monto: defaultLimitCs,
+        es_techo_quemado: true,
+      };
+      consider(hardcodedRule, playNumero, prevSellerCs, requestedPlayCs);
+    }
+  }
+
   return best;
 }
 
 export function isTicketCancelled(ticket: any): boolean {
+  // [APLICACION_TECHO_QUEMADO] Exclusión de tickets anulados o cancelados para que no consuman techo
   if (!ticket) return true;
   if (ticket.anulado === true) return true;
   const estado = String(ticket.estado ?? "").trim().toLowerCase();
@@ -257,6 +382,7 @@ export function isTicketCancelled(ticket: any): boolean {
 }
 
 export function getTicketPlaysCs(ticket: any, juego: string, tasaCambio: number): { numero: string; amountCs: number }[] {
+  // [APLICACION_TECHO_QUEMADO] Ignorar jugadas de boletos anulados/cancelados y normalizar ceros a la izquierda
   if (isTicketCancelled(ticket)) return [];
   const moneda = ticket.moneda ?? "C$";
   const rawJugadas = Array.isArray(ticket.jugadas) && ticket.jugadas.length > 0
@@ -293,6 +419,7 @@ export function addTicketToSoldByNumber(
 }
 
 export function getTicketCycleDate(ticket: any): string {
+  // [APLICACION_TECHO_QUEMADO] Fecha de ciclo en zona America/Managua para reiniciar acumulados en cada jornada/sorteo
   if (!ticket) return "";
   return toNicaraguaDateStr(
     ticket.fecha_venta ?? ticket.timestamp_servidor ?? ticket.fecha_emision ?? ticket.timestamp

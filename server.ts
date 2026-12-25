@@ -11,6 +11,7 @@ import { createRequire } from "node:module";
 import dotenv from "dotenv";
 import { normalizeNumeroForGame } from "./src/lib/game-utils";
 import {
+  DEFAULT_GAME_LIMITS_CS,
   evaluateLimits,
   resolveLimitAmount,
   addTicketToSoldByNumber,
@@ -2561,6 +2562,7 @@ const LIMITES_CONSUMO_COLLECTION = "limites_consumo";
  * para evitar "/" u otros caracteres inválidos en IDs de documento.
  */
 function buildLimitConsumptionDocId(sorteoId: string, fecha: string, numeroKey: string): string {
+  // [APLICACION_TECHO_QUEMADO] Reinicio automático del acumulado al cambiar de sorteo (id_sorteo) o fecha de ciclo
   return encodeURIComponent(JSON.stringify([
     String(sorteoId ?? ""),
     String(fecha ?? ""),
@@ -2569,6 +2571,7 @@ function buildLimitConsumptionDocId(sorteoId: string, fecha: string, numeroKey: 
 }
 
 function ticketMatchesAggregateSorteo(ticket: any, sorteoId: string, juego: string, sorteoNombre: string): boolean {
+  // [APLICACION_TECHO_QUEMADO] Aislar consumo únicamente a los boletos que pertenecen al mismo id_sorteo / sorteo activo
   const ticketSorteoId = String(ticket?.id_sorteo ?? "").trim();
   const ticketJuego = String(ticket?.id_juego ?? ticket?.juego ?? "").trim();
   if (ticketSorteoId && ticketSorteoId === sorteoId) return true;
@@ -2626,6 +2629,7 @@ function buildTicketAggregateIdentity(ticket: any): {
   }
   const tasa = Number(ticket?.tasa_cambio_aplicada) || Number(db.configuracion.tasa_cambio) || 36.5;
   const perNumber: SoldByNumber = {};
+  // [APLICACION_TECHO_QUEMADO] Excluir tickets anulados/cancelados al construir identidad de consumo de techos
   if (fecha && sorteoId && juego && !isTicketCancelled(ticket)) {
     addTicketToSoldByNumber(perNumber, ticket, juego, tasa);
   }
@@ -2721,6 +2725,7 @@ async function cancelTicketAtomic(firestoreDb: any, docId: string, nowIso: strin
       throw err;
     }
 
+    // [APLICACION_TECHO_QUEMADO] Al anular un boleto en transacción, liberar inmediatamente su consumo del agregado por número/vendedor/sorteo
     const identity = buildTicketAggregateIdentity(latest);
     if (identity.numberKeys.length > 0 && identity.fecha) {
       const aggregateCollection = firestoreDb.collection(LIMITES_CONSUMO_COLLECTION);
@@ -2787,6 +2792,7 @@ async function editTicketDatesAtomic(
     const nextTicket = { ...latest, ...updates };
     const oldDate = getTicketCycleDate(latest);
     const newDate = getTicketCycleDate(nextTicket);
+    // [APLICACION_TECHO_QUEMADO] Al editar la fecha de ciclo de un boleto activo, trasladar su consumo al nuevo ciclo/sorteo
     const identity = buildTicketAggregateIdentity(latest);
 
     if (
@@ -2920,6 +2926,7 @@ app.post("/api/ventas", checkAuth(), async (req, res) => {
 
   const jugadasBody = rawJugadasBody.map((j: any) => ({
     ...j,
+    // [APLICACION_TECHO_QUEMADO] Normalización temprana de ceros a la izquierda para Juega 4 (0000-9999)
     numero: isJuega4Game(juego) ? normalizeNumeroForGame(j.numero, juego) : j.numero
   }));
   const normalizedNumeroJugado = isJuega4Game(juego)
@@ -3008,12 +3015,14 @@ app.post("/api/ventas", checkAuth(), async (req, res) => {
   }
 
   // 2.5 AGREGADO DE TECHOS: claves del sorteo/fecha y montos solicitados en C$
+  // [APLICACION_TECHO_QUEMADO] Reinicio por sorteo y ciclo diario: clave compuesta por (aggregateSorteoId, aggregateDate)
   const aggregateSorteoId = String(selectedSorteo?.id || id_sorteo || sorteo);
   const aggregateSorteoName = String(selectedSorteo?.nombre || sorteo);
   const aggregateJuego = String(selectedSorteo?.juego || juego);
   const aggregateDate = fecha_venta_servidor;
   const requestedByNumberCs = new Map<string, number>();
   for (const j of jugadasBody) {
+    // [APLICACION_TECHO_QUEMADO] Normalización de ceros a la izquierda por juego (2/3/4 dígitos y DD-Mes en Fechas)
     const numeroKey = normalizeNumeroForGame(j.numero, juego);
     if (!numeroKey || numeroKey === TOTAL_CONSUMPTION_KEY) {
       return res.status(400).json({
@@ -3093,6 +3102,7 @@ app.post("/api/ventas", checkAuth(), async (req, res) => {
         });
 
         for (const rawTicket of ticketDocsById.values()) {
+          // [APLICACION_TECHO_QUEMADO] Excluir tickets anulados/cancelados y boletos de otros sorteos/fechas al sembrar agregados
           if (isTicketCancelled(rawTicket)) continue;
           if (getTicketCycleDate(rawTicket) !== aggregateDate) continue;
           if (!ticketMatchesAggregateSorteo(rawTicket, aggregateSorteoId, aggregateJuego, aggregateSorteoName)) continue;
@@ -3139,6 +3149,7 @@ app.post("/api/ventas", checkAuth(), async (req, res) => {
       // Validación de techos DENTRO de la transacción: lectura + validación +
       // escritura son atómicas, por lo que dos ventas concurrentes no pueden
       // superar el mismo techo.
+      // [APLICACION_TECHO_QUEMADO] Evaluación atómica en runTransaction combinando `limites_numeros` de Firestore y `DEFAULT_GAME_LIMITS_CS`
       const limitEvaluation = evaluateLimits({
         juego: aggregateJuego,
         sorteo: aggregateSorteoName,
@@ -3152,17 +3163,20 @@ app.post("/api/ventas", checkAuth(), async (req, res) => {
         limits: limitsTx,
         soldByNumber,
         totalSoldCs: totalAggregate.totalCs,
-        totalSoldBySeller: totalAggregate.porVendedor
+        totalSoldBySeller: totalAggregate.porVendedor,
+        defaultGameLimitsCs: DEFAULT_GAME_LIMITS_CS
       });
 
       if (limitEvaluation?.isExceeded) {
+        const isHardcodedDefault = Boolean(limitEvaluation.rule?.es_techo_quemado);
         const scopeLabel = limitEvaluation.scope === "GLOBAL" ? "GLOBAL" : "INDIVIDUAL (Vendedor)";
+        const sourceLabel = isHardcodedDefault ? " POR DEFECTO" : "";
         const availableCs = Math.max(0, limitEvaluation.disponibleCs);
         const availableMsg = moneda === "C$"
           ? `C$ ${availableCs.toFixed(2)}`
           : `$ ${(availableCs / tasaTx).toFixed(2)}`;
         const limitError: any = new Error(
-          `VENTA RECHAZADA (LÍMITE ${scopeLabel}): El número "${limitEvaluation.numero}" en "${aggregateJuego}" para el sorteo "${aggregateSorteoName}" tiene un techo de venta asignado de C$ ${limitEvaluation.limitMontoCs.toFixed(2)}. Vendido en este sorteo (hoy): C$ ${limitEvaluation.totalPrevSalesCs.toFixed(2)}. Cupo restante: ${availableMsg}.`
+          `VENTA RECHAZADA (LÍMITE ${scopeLabel}${sourceLabel}): El número "${limitEvaluation.numero}" en "${aggregateJuego}" para el sorteo "${aggregateSorteoName}" tiene un techo de venta asignado de C$ ${limitEvaluation.limitMontoCs.toFixed(2)}. Vendido en este sorteo (hoy): C$ ${limitEvaluation.totalPrevSalesCs.toFixed(2)}. Cupo restante: ${availableMsg}.`
         );
         limitError.statusCode = 400;
         throw limitError;
